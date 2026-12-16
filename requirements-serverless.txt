@@ -1,0 +1,22 @@
+# Dépendances minimales du worker RunPod Serverless (DIA)
+# (les dépendances Web/RAG de backend/requirements.txt ne sont pas nécessaires ici)
+
+# SDK RunPod Serverless
+runpod>=1.6.0
+
+# Deep Learning & Audio (torch/torchaudio sont installés avec CUDA dans le Dockerfile)
+torch>=2.4.0
+torchaudio>=2.4.0
+transformers>=4.46.0
+accelerate>=1.0.0
+
+# TTS xTTS Wolof (coqui-tts fournit le module TTS)
+coqui-tts[codec]>=0.22.0
+soundfile>=0.12.1
+librosa>=0.10.2
+numpy>=1.26.0
+
+# Réseau / configuration
+httpx>=0.27.0
+python-dotenv>=1.0.1
+huggingface_hub>=0.26.0

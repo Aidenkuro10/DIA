@@ -145,6 +145,7 @@ class XttsWolofTts:
         self.sampling_rate = 24000
         self._gpt_cond_latent = None
         self._speaker_embedding = None
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     def load(self) -> float:
         t0 = time.time()
@@ -184,7 +185,8 @@ class XttsWolofTts:
             )
         finally:
             xtts_mod.load_fsspec = original_loader
-        model.to("cpu")
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        model.to(self.device)
         model.eval()
         self.model = model
         self.sampling_rate = int(getattr(cfg.audio, "output_sample_rate", 24000))

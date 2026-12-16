@@ -83,6 +83,8 @@ class MmsAsr:
             low_cpu_mem_usage=True,
         )
         self.model.load_adapter(language)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model.to(device)
         self.model.eval()
         self.language = language
         return time.time() - t0
@@ -92,6 +94,8 @@ class MmsAsr:
             raise RuntimeError("Le modèle ASR n'est pas chargé.")
         t0 = time.time()
         inputs = self.processor(audio_16k, sampling_rate=16000, return_tensors="pt")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        inputs = {k: v.to(device) for k, v in inputs.items()}
         with torch.no_grad():
             logits = self.model(**inputs).logits
         ids = logits.argmax(dim=-1)

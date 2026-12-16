@@ -1,0 +1,28 @@
+# Secrets et configuration locale
+.env
+.env.*
+*.pem
+*.key
+
+# Gros fichiers locaux : ne jamais envoyer dans le contexte de build
+models/
+outputs/
+.venv/
+venv/
+.git/
+**/__pycache__/
+**/*.pyc
+**/.cache/
+
+# Médias lourds
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+*.safetensors
+*.pth
+*.pt
+*.bin
+*.onnx
+*.ckpt
