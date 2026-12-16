@@ -36,6 +36,8 @@ class TurnResult:
     output_stats: dict[str, Any]
     total_seconds: float
     online_asr_error: str | None = None
+    asr_confidence: float | None = None
+    asr_trimmed_duration_s: float | None = None
 
 
 class VoiceLoop:
@@ -67,6 +69,8 @@ class VoiceLoop:
         )
         asr_load_s = 0.0
         asr_infer_s = 0.0
+        asr_confidence: float | None = None
+        asr_trimmed_duration_s: float | None = None
         online_asr_error: str | None = None
         transcript = ""
         asr_engine = ""
@@ -92,7 +96,13 @@ class VoiceLoop:
             self.log(f"      ASR chargé en {asr_load_s:.1f} s")
             self.log("      Transcription en cours...")
             transcript, asr_infer_s = self.asr.transcribe(samples)
-            self.log(f"      Transcription obtenue en {asr_infer_s:.1f} s")
+            asr_confidence = self.asr.last_confidence
+            asr_trimmed_duration_s = round(self.asr.last_trimmed_duration_s, 2)
+            self.log(
+                f"      Transcription obtenue en {asr_infer_s:.1f} s "
+                f"(confiance≈{asr_confidence}, segments={self.asr.last_segments}, "
+                f"audio prétraité={asr_trimmed_duration_s} s)"
+            )
             asr_engine = self.asr.engine_name
             self.asr.unload()
             self.log("      ASR déchargé (mémoire libérée)")
@@ -113,11 +123,13 @@ class VoiceLoop:
             self.log(f"      Entrée de connaissance utilisée : {brain_result.matched_entry}")
         if brain_result.online_error:
             self.log(f"      LLM en ligne indisponible : {brain_result.online_error} → repli règles locales")
-        if brain_result.source == "regles_locales" and brain_result.intent in ("inconnu", "transfert_humain"):
+        if brain_result.source == "regles_locales" and brain_result.intent == "inconnu":
             self.log(
-                "      Réponse de repli honnête : aucun modèle en ligne joignable, "
-                "transfert humain proposé"
+                "      Réponse de repli honnête : je n'ai pas compris, "
+                "je demande de reformuler (pas de transfert automatique)"
             )
+        if brain_result.intent == "transfert_humain":
+            self.log("      Sujet sensible : transfert humain proposé")
         self.log(f"      Réponse texte : {brain_result.text!r}")
 
         # ------------------------------------------------------------------
@@ -164,6 +176,8 @@ class VoiceLoop:
             output_stats=stats,
             total_seconds=round(total_s, 2),
             online_asr_error=online_asr_error,
+            asr_confidence=asr_confidence,
+            asr_trimmed_duration_s=asr_trimmed_duration_s,
         )
 
         result_file = out_dir / f"{ts_tag}_result.json"

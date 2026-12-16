@@ -213,6 +213,7 @@ def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
     load_s = asr.load(language)
     samples, sr, source_duration = load_wav(audio_file, target_sr=16000)
     text, infer_s = asr.transcribe(samples)
+    asr_confidence = asr.last_confidence
     asr.unload()
     return {
         "status": "success",
@@ -220,6 +221,7 @@ def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
         "engine": asr.engine_name,
         "language": language,
         "transcript": text,
+        "asr_confidence": asr_confidence,
         "input_duration_s": round(float(source_duration), 3),
         "sample_rate": int(sr),
         "timings": {
@@ -257,6 +259,7 @@ def _handle_voice(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
         "transcript": result.transcript,
         "response_text": result.brain.get("text"),
         "response_language": result.brain.get("language"),
+        "asr_confidence": result.asr_confidence,
         "brain": result.brain,
         "asr_engine": result.asr_engine,
         "tts_engine": result.tts_engine,
