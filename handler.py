@@ -4,7 +4,8 @@ Le worker expose une synthèse vocale wolof (xTTS-v2) et, si besoin, le pipeline
 vocal complet (audio -> ASR MMS-1B-ALL -> cerveau -> TTS).
 
 Format de requête RunPod (`job["input"]`) :
-  - Synthèse vocale : {"text": "...", "language": "wol", "speed": 1.06}
+  - Synthèse vocale : {"text": "...", "language": "wol", "speed": 1.0}
+    (paramètres optionnels : temperature, top_k, top_p, repetition_penalty, do_sample)
   - ASR seul         : {"mode": "asr", "audio_base64": "...", "language": "wol"}
   - Boucle vocale    : {"mode": "voice", "audio_base64": "...", "language": "wol"}
 
@@ -174,15 +175,49 @@ def _handle_tts(inp: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             f"Langue TTS non gérée : {language!r}. Langues disponibles : {sorted(XTTS_LANG_MAP)}"
         )
-    try:
-        speed = float(inp.get("speed", 1.06))
-    except (TypeError, ValueError):
-        speed = 1.06
-    speed = max(0.5, min(1.6, speed))
+    def _opt_float(key: str, default: float, lo: float, hi: float) -> float:
+        raw = inp.get(key, default)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
+    def _opt_int(key: str, default: int, lo: int, hi: int) -> int:
+        raw = inp.get(key, default)
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
+    def _opt_bool(key: str, default: bool) -> bool:
+        raw = inp.get(key, default)
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("0", "false", "no", "off")
+        return bool(raw)
+
+    speed = _opt_float("speed", SETTINGS.xtts_speed, 0.5, 1.6)
+    temperature = _opt_float("temperature", SETTINGS.xtts_temperature, 0.05, 1.5)
+    top_k = _opt_int("top_k", SETTINGS.xtts_top_k, 1, 200)
+    top_p = _opt_float("top_p", SETTINGS.xtts_top_p, 0.1, 1.0)
+    repetition_penalty = _opt_float(
+        "repetition_penalty", SETTINGS.xtts_repetition_penalty, 1.0, 20.0
+    )
+    do_sample = _opt_bool("do_sample", SETTINGS.xtts_do_sample)
 
     with _TTS_LOCK:
         tts = _get_tts()
-        wav, sr, synth_s = tts.synthesize(text, language=language, speed=speed)
+        wav, sr, synth_s = tts.synthesize(
+            text,
+            language=language,
+            speed=speed,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            repetition_penalty=repetition_penalty,
+            do_sample=do_sample,
+        )
         engine = tts.engine_name
         load_s = _TTS_LOAD_SECONDS or 0.0
 

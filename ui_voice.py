@@ -101,7 +101,7 @@ def _ensure_wav(raw: bytes, filename: str = "") -> bytes:
 class TtsRequest(BaseModel):
     text: str
     language: str = "wol"
-    speed: float = 1.06
+    speed: float = 1.0
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -263,9 +263,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="flex:1; min-width:160px">
         <label>Vitesse</label>
         <select id="tts-speed">
-          <option value="0.95">0.95 — lent</option>
-          <option value="1.06" selected>1.06 — normal</option>
-          <option value="1.2">1.20 — rapide</option>
+          <option value="0.92">0.92 — lent</option>
+          <option value="1.00" selected>1.00 — naturel</option>
+          <option value="1.12">1.12 — rapide</option>
         </select>
       </div>
     </div>

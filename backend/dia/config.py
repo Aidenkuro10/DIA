@@ -83,6 +83,38 @@ class Settings:
     # Langues gérées par MMS-1B-ALL téléchargées localement
     mms_languages: tuple[str, ...] = ("wol", "ful", "dyo", "fra", "eng", "por", "bam", "ptu")
 
+    # --- Réglages xTTS Wolof (surchargeables par variables d'environnement) ---
+    xtts_speed: float = field(
+        default_factory=lambda: float(os.environ.get("XTTS_SPEED", "1.0"))
+    )
+    xtts_temperature: float = field(
+        default_factory=lambda: float(os.environ.get("XTTS_TEMPERATURE", "0.65"))
+    )
+    xtts_top_k: int = field(
+        default_factory=lambda: int(os.environ.get("XTTS_TOP_K", "50"))
+    )
+    xtts_top_p: float = field(
+        default_factory=lambda: float(os.environ.get("XTTS_TOP_P", "0.85"))
+    )
+    xtts_repetition_penalty: float = field(
+        default_factory=lambda: float(os.environ.get("XTTS_REPETITION_PENALTY", "5.0"))
+    )
+    # Décodage glouton par défaut : plus stable sur ce checkpoint fine-tuné
+    # (moins d'hallucinations/syllabes parasites que l'échantillonnage).
+    xtts_do_sample: bool = field(
+        default_factory=lambda: os.environ.get("XTTS_DO_SAMPLE", "0").strip().lower()
+        not in ("0", "false", "no", "off")
+    )
+    xtts_gpt_cond_len: int = field(
+        default_factory=lambda: int(os.environ.get("XTTS_GPT_COND_LEN", "6"))
+    )
+    xtts_reference_trim_db: float = field(
+        default_factory=lambda: float(os.environ.get("XTTS_REF_TRIM_DB", "25"))
+    )
+    xtts_max_chunk_chars: int = field(
+        default_factory=lambda: int(os.environ.get("XTTS_MAX_CHUNK_CHARS", "180"))
+    )
+
     @property
     def llm_configured(self) -> bool:
         return bool(self.llm_base_url.strip() and self.llm_api_key.strip())

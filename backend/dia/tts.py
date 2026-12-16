@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Tuple
 
@@ -16,6 +18,224 @@ from .config import SETTINGS
 XTTS_LANG_MAP = {"wol": "wo", "fra": "fr", "eng": "en"}
 
 _XTTS_WOLOF_PATCHED = False
+
+# ---------------------------------------------------------------------------
+# Préparation du texte wolof pour xTTS
+# ---------------------------------------------------------------------------
+
+_WOLOF_ONES = [
+    "tus", "benn", "ñaar", "ñett", "ñeent", "juróom",
+    "juróom-benn", "juróom-ñaar", "juróom-ñett", "juróom-ñeent",
+]
+_WOLOF_TENS = {
+    2: "ñaar-fukk", 3: "ñett-fukk", 4: "ñeent-fukk", 5: "juróom-fukk",
+    6: "juróom-benn-fukk", 7: "juróom-ñaar-fukk", 8: "juróom-ñett-fukk",
+    9: "juróom-ñeent-fukk",
+}
+
+
+def _number_to_wolof(n: int) -> str | None:
+    """Convertit un entier raisonnable en wolof (0..999 999)."""
+    if n < 0 or n > 999_999:
+        return None
+    if n < 10:
+        return _WOLOF_ONES[n]
+    if n == 10:
+        return "fukk"
+    if n < 20:
+        return "fukk ak " + _WOLOF_ONES[n - 10]
+    if n < 100:
+        tens, unit = divmod(n, 10)
+        base = _WOLOF_TENS[tens]
+        return base if unit == 0 else f"{base} ak {_WOLOF_ONES[unit]}"
+    if n < 1000:
+        hundreds, rem = divmod(n, 100)
+        head = "téeméer" if hundreds == 1 else f"{_WOLOF_ONES[hundreds]} téeméer"
+        if rem == 0:
+            return head
+        tail = _number_to_wolof(rem)
+        return f"{head} ak {tail}" if tail else head
+    thousands, rem = divmod(n, 1000)
+    head = "junni" if thousands == 1 else f"{_number_to_wolof(thousands)} junni"
+    if rem == 0:
+        return head
+    tail = _number_to_wolof(rem)
+    return f"{head} ak {tail}" if tail else head
+
+
+# Variantes orthographiques / phonétiques fréquentes -> orthographe canonique
+# attendue par le fine-tuning wolof de xTTS (vocabulaire BPE entraîné).
+_WOLOF_CANONICAL_FORMS: list[tuple[str, str]] = [
+    (r"\bj[eë]r[eë]\s+j[eë]f\b", "jërëjëf"),
+    (r"\bj[eë]r[eë]j[eë]f\b", "jërëjëf"),
+    (r"\bj[eë]r[eë]jef\b", "jërëjëf"),
+    (r"\bjerejef\b", "jërëjëf"),
+    (r"\bjerjef\b", "jërëjëf"),
+    (r"\bnanga\s*def\b", "nanga def"),
+    (r"\bnaka\s*nga\s*def\b", "naka nga def"),
+    (r"\bnaka\s*mu\s*def\b", "naka mu def"),
+    (r"\bmaa\s*ngi\b", "maa ngi"),
+    (r"\bmaangi\b", "maa ngi"),
+    (r"\blan\s*nga\b", "lan nga"),
+    (r"\blannga\b", "lan nga"),
+    (r"\bsalam\s+aleekum\b", "salaam aleekum"),
+    (r"\bassalam\s+aleekum\b", "salaam aleekum"),
+]
+
+# Graphie de prononciation pour xTTS : le « j » wolof se prononce /dʒ/.
+# Le token BPE unique « jërëjëf » est mal articulé par le checkpoint ; la graphie
+# « djërëdjëf » guide mieux le modèle (validé par boucle TTS -> ASR MMS).
+_WOLOF_TTS_PRONUNCIATION: list[tuple[str, str]] = [
+    (r"\bjërëjëf\b", "djërëdjëf"),
+]
+
+
+def prepare_tts_text(text: str, language: str = "wol") -> str:
+    """Nettoie et normalise le texte avant envoi à xTTS.
+
+    - normalisation Unicode NFC, apostrophes/tirets/espaces insécables ;
+    - suppression des symboles parasites (markdown, emojis) sans toucher aux
+      caractères wolof (ë, à, ñ, ŋ, ó...) ;
+    - remplacement des variantes orthographiques par la forme canonique
+      (notamment « jërëjëf ») ;
+    - expansion des nombres en mots wolof ;
+    - ponctuation propre et point final pour aider l'articulation.
+    """
+    t = unicodedata.normalize("NFC", text or "")
+    t = (
+        t.replace("\u00a0", " ")
+        .replace("\u2019", "'")
+        .replace("\u2018", "'")
+        .replace("\u02bc", "'")
+        .replace("`", "'")
+        .replace("—", " - ")
+        .replace("–", " - ")
+        .replace("…", "...")
+    )
+    # Symboles décoratifs / markdown / emojis -> espace
+    cleaned_chars = []
+    for ch in t:
+        if ch.isalnum() or ch in " .,!?;:'-":
+            cleaned_chars.append(ch)
+        else:
+            cleaned_chars.append(" ")
+    t = "".join(cleaned_chars)
+
+    # Apostrophes et ponctuation : espacements propres
+    t = re.sub(r"\s*'\s*", "'", t)
+    t = re.sub(r"\s+([,.;:!?])", r"\1", t)
+    t = re.sub(r"([,.;:!?])(?=[^\s\d])", r"\1 ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+
+    if language == "wol":
+        for pattern, repl in _WOLOF_CANONICAL_FORMS:
+            t = re.sub(pattern, repl, t, flags=re.IGNORECASE)
+        for pattern, repl in _WOLOF_TTS_PRONUNCIATION:
+            t = re.sub(pattern, repl, t, flags=re.IGNORECASE)
+
+        def _num_repl(match: re.Match[str]) -> str:
+            words = _number_to_wolof(int(match.group(0)))
+            return words if words else match.group(0)
+
+        t = re.sub(r"\b\d{1,6}\b", _num_repl, t)
+
+    t = re.sub(r"\s+", " ", t).strip()
+    if t and t[-1] not in ".!?":
+        t += "."
+    return t
+
+
+def split_tts_chunks(text: str, max_chars: int = 180) -> list[str]:
+    """Découpe le texte en segments courts (phrases puis propositions).
+
+    Des segments courts améliorent l'articulation et évitent les troncatures
+    du conditionnement xTTS, tout en gardant la ponctuation naturelle.
+    """
+    max_chars = max(40, int(max_chars))
+    text = (text or "").strip()
+    if not text:
+        return []
+    # Réponse courte : on laisse xTTS gérer la prosodie d'un seul tenant.
+    if len(text) <= max_chars:
+        return [text]
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for sent in sentences:
+        if len(sent) > max_chars:
+            if cur:
+                chunks.append(cur)
+                cur = ""
+            clauses = [c.strip() for c in re.split(r"(?<=[,;:])\s+", sent) if c.strip()]
+            for clause in clauses:
+                if len(clause) > max_chars:
+                    if cur:
+                        chunks.append(cur)
+                        cur = ""
+                    line = ""
+                    for word in clause.split():
+                        if line and len(line) + 1 + len(word) > max_chars:
+                            chunks.append(line)
+                            line = word
+                        else:
+                            line = f"{line} {word}".strip()
+                    if line:
+                        if cur and len(cur) + 1 + len(line) <= max_chars:
+                            cur = f"{cur} {line}".strip()
+                        else:
+                            chunks.append(line)
+                elif cur and len(cur) + 1 + len(clause) > max_chars:
+                    chunks.append(cur)
+                    cur = clause
+                else:
+                    cur = f"{cur} {clause}".strip()
+        elif cur and len(cur) + 1 + len(sent) > max_chars:
+            chunks.append(cur)
+            cur = sent
+        else:
+            cur = f"{cur} {sent}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks or [text]
+
+
+def _trim_silence_wav(wav: np.ndarray, sr: int, threshold_ratio: float = 0.02, margin_s: float = 0.05) -> np.ndarray:
+    """Rogne les silences trop marqués au début/à la fin d'un segment audio."""
+    arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    frame = max(1, int(0.02 * sr))
+    n_frames = max(1, arr.size // frame)
+    frames = arr[: n_frames * frame].reshape(n_frames, frame)
+    energies = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    peak_e = float(np.max(energies)) if energies.size else 0.0
+    if peak_e <= 1e-5:
+        return arr
+    voiced = np.where(energies > max(peak_e * threshold_ratio, 1e-4))[0]
+    if voiced.size == 0:
+        return arr
+    margin = int(margin_s * sr)
+    start = max(0, int(voiced[0]) * frame - int(0.04 * sr))
+    end = min(arr.size, int(voiced[-1] + 1) * frame + margin)
+    return arr[start:end]
+
+
+def _finalize_wav(wav: np.ndarray, sr: int) -> np.ndarray:
+    """Supprime la composante continue, lisse les bords et normalise le niveau."""
+    arr = np.asarray(wav, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return arr
+    arr = arr - float(np.mean(arr))
+    fade = min(int(0.008 * sr), arr.size // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+        arr[:fade] *= ramp
+        arr[-fade:] *= ramp[::-1]
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    if peak > 1e-5:
+        arr = arr * (0.92 / peak)
+    return np.clip(arr, -0.99, 0.99).astype(np.float32)
 
 
 def _patch_xtts_tokenizer_for_wolof() -> None:
@@ -145,6 +365,8 @@ class XttsWolofTts:
         self.sampling_rate = 24000
         self._gpt_cond_latent = None
         self._speaker_embedding = None
+        self._reference_tensor = None
+        self._reference_stats: dict[str, float] = {}
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
     def load(self) -> float:
@@ -192,47 +414,92 @@ class XttsWolofTts:
         self.sampling_rate = int(getattr(cfg.audio, "output_sample_rate", 24000))
         return time.time() - t0
 
+    def _build_reference_tensor(self, target_sr: int = 22050) -> torch.Tensor:
+        """Charge, rogne et normalise l'audio de référence (speaker_wav).
+
+        La référence d'origine (anta_sample.wav, 44,1 kHz) contient ~1,4 s de
+        silence et un niveau faible ; on la nettoie pour obtenir des latents
+        de locuteur plus stables et moins d'accent parasite.
+        """
+        import soundfile as sf
+        import librosa
+
+        data, sr = sf.read(str(self.reference_audio), dtype="float32", always_2d=False)
+        if data.ndim > 1:
+            data = data.mean(axis=1)
+        data = np.asarray(data, dtype=np.float32).reshape(-1)
+        if data.size == 0:
+            raise RuntimeError("Audio de référence xTTS vide.")
+        if sr != target_sr:
+            data = librosa.resample(data, orig_sr=sr, target_sr=target_sr).astype(np.float32)
+        data = data - float(np.mean(data))
+
+        # Rogner les silences début/fin (seuil relatif à l'énergie de trame).
+        trim_db = max(5.0, float(SETTINGS.xtts_reference_trim_db))
+        try:
+            data = librosa.effects.trim(data, top_db=trim_db)[0].astype(np.float32)
+        except Exception:  # noqa: BLE001
+            data = _trim_silence_wav(data, target_sr)
+
+        # Normalisation douce du niveau de la référence.
+        peak = float(np.max(np.abs(data))) if data.size else 0.0
+        if peak > 1e-5:
+            data = data * (0.85 / peak)
+
+        # Petite marge de silence pour stabiliser le début de la condition.
+        margin = np.zeros(int(0.08 * target_sr), dtype=np.float32)
+        data = np.concatenate([margin, data.astype(np.float32), margin])
+        self._reference_stats = {
+            "duration_s": round(float(data.size / target_sr), 2),
+            "peak": round(float(np.max(np.abs(data))), 3),
+        }
+        tensor = torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
+        return torch.clamp(tensor, -1.0, 1.0)
+
     def _ensure_latents(self) -> float:
         if self._gpt_cond_latent is not None and self._speaker_embedding is not None:
             return 0.0
         t0 = time.time()
 
         # torchaudio.load passe par torchcodec dont une DLL ne se charge pas ici.
-        # On remplace temporairement le chargeur audio de xTTS par soundfile+librosa.
-        import soundfile as sf
+        # On remplace temporairement le chargeur audio de xTTS par soundfile+librosa
+        # en lui fournissant directement la référence prétraitée.
         import TTS.tts.models.xtts as xtts_mod
 
-        def _load_audio_sf(audiopath, sampling_rate):
-            data, sr = sf.read(str(audiopath), dtype="float32", always_2d=False)
-            if data.ndim > 1:
-                data = data.mean(axis=1)
-            if sr != sampling_rate:
-                import librosa
+        reference = self._build_reference_tensor(target_sr=22050)
 
-                data = librosa.resample(data, orig_sr=sr, target_sr=sampling_rate)
-            tensor = torch.from_numpy(np.asarray(data, dtype=np.float32)).unsqueeze(0)
-            return torch.clamp(tensor, -1.0, 1.0)
+        def _load_audio_sf(audiopath, sampling_rate):
+            return reference
 
         original_load_audio = xtts_mod.load_audio
         xtts_mod.load_audio = _load_audio_sf
         try:
+            cond_len = max(3, int(SETTINGS.xtts_gpt_cond_len))
             gpt_cond_latent, speaker_embedding = self.model.get_conditioning_latents(
                 audio_path=[str(self.reference_audio)],
-                gpt_cond_len=self.model.config.gpt_cond_len,
-                max_ref_length=self.model.config.max_ref_len,
-                sound_norm_refs=self.model.config.sound_norm_refs,
+                gpt_cond_len=cond_len,
+                gpt_cond_chunk_len=cond_len,
+                max_ref_length=int(getattr(self.model.config, "max_ref_len", 30) or 30),
+                sound_norm_refs=True,
+                librosa_trim_db=None,
             )
         finally:
             xtts_mod.load_audio = original_load_audio
         self._gpt_cond_latent = gpt_cond_latent
         self._speaker_embedding = speaker_embedding
+        self._reference_tensor = reference.cpu()
         return time.time() - t0
 
     def synthesize(
         self,
         text: str,
         language: str = "wol",
-        speed: float = 1.06,
+        speed: float | None = None,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float | None = None,
+        do_sample: bool | None = None,
         split_sentences: bool = True,
     ) -> Tuple[np.ndarray, int, float]:
         if self.model is None:
@@ -240,24 +507,72 @@ class XttsWolofTts:
         if language not in XTTS_LANG_MAP:
             raise ValueError(f"Langue xTTS non gérée : {language}")
 
+        prepared = prepare_tts_text(text, language=language)
+        if not prepared:
+            raise ValueError("Texte vide après normalisation.")
+
+        speed = float(SETTINGS.xtts_speed if speed is None else speed)
+        speed = max(0.5, min(1.6, speed))
+        temperature = float(SETTINGS.xtts_temperature if temperature is None else temperature)
+        top_k = int(SETTINGS.xtts_top_k if top_k is None else top_k)
+        top_p = float(SETTINGS.xtts_top_p if top_p is None else top_p)
+        repetition_penalty = float(
+            SETTINGS.xtts_repetition_penalty if repetition_penalty is None else repetition_penalty
+        )
+        do_sample = bool(SETTINGS.xtts_do_sample if do_sample is None else do_sample)
+
+        if split_sentences:
+            chunks = split_tts_chunks(prepared, max_chars=SETTINGS.xtts_max_chunk_chars)
+        else:
+            chunks = [prepared]
+
         self._ensure_latents()
         t0 = time.time()
-        result = self.model.inference(
-            text=text.lower().strip(),
-            gpt_cond_latent=self._gpt_cond_latent,
-            speaker_embedding=self._speaker_embedding,
-            do_sample=False,
-            speed=speed,
-            language=XTTS_LANG_MAP[language],
-            enable_text_splitting=split_sentences,
-        )
-        wav = np.asarray(result["wav"], dtype=np.float32).reshape(-1)
-        return wav, self.sampling_rate, time.time() - t0
+        pieces: list[np.ndarray] = []
+        sr = self.sampling_rate
+        for chunk in chunks:
+            result = self.model.inference(
+                text=chunk.lower().strip(),
+                gpt_cond_latent=self._gpt_cond_latent,
+                speaker_embedding=self._speaker_embedding,
+                temperature=temperature,
+                length_penalty=1.0,
+                repetition_penalty=repetition_penalty,
+                top_k=top_k,
+                top_p=top_p,
+                do_sample=do_sample,
+                num_beams=1,
+                speed=speed,
+                language=XTTS_LANG_MAP[language],
+                enable_text_splitting=False,
+            )
+            piece = np.asarray(result["wav"], dtype=np.float32).reshape(-1)
+            if piece.size:
+                pieces.append(_trim_silence_wav(piece, sr))
+
+        if not pieces:
+            raise RuntimeError("xTTS n'a produit aucun audio.")
+
+        if len(pieces) > 1:
+            pause = np.zeros(int(0.14 * sr), dtype=np.float32)
+            merged: list[np.ndarray] = []
+            for idx, piece in enumerate(pieces):
+                if idx:
+                    merged.append(pause)
+                merged.append(piece)
+            wav = np.concatenate(merged)
+        else:
+            wav = pieces[0]
+
+        wav = _finalize_wav(wav, sr)
+        return wav, sr, time.time() - t0
 
     def unload(self) -> None:
         self.model = None
         self._gpt_cond_latent = None
         self._speaker_embedding = None
+        self._reference_tensor = None
+        self._reference_stats = {}
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
