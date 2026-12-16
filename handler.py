@@ -249,6 +249,10 @@ def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
     samples, sr, source_duration = load_wav(audio_file, target_sr=16000)
     text, infer_s = asr.transcribe(samples)
     asr_confidence = asr.last_confidence
+    asr_clarity = asr.last_clarity
+    asr_noisy = asr.last_noisy
+    asr_raw_text = asr.last_raw_text
+    asr_alt = asr.last_alt_transcript
     asr.unload()
     return {
         "status": "success",
@@ -256,7 +260,11 @@ def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
         "engine": asr.engine_name,
         "language": language,
         "transcript": text,
+        "asr_raw_text": asr_raw_text,
+        "asr_alt_transcript": asr_alt,
         "asr_confidence": asr_confidence,
+        "asr_clarity": asr_clarity,
+        "asr_noisy": asr_noisy,
         "input_duration_s": round(float(source_duration), 3),
         "sample_rate": int(sr),
         "timings": {
@@ -292,12 +300,17 @@ def _handle_voice(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
         "status": "success",
         "mode": "voice",
         "transcript": result.transcript,
+        "asr_raw_text": result.asr_raw_text,
+        "asr_alt_transcript": result.asr_alt_transcript,
         "response_text": result.brain.get("text"),
         "response_language": result.brain.get("language"),
         "asr_confidence": result.asr_confidence,
+        "asr_clarity": result.asr_clarity,
+        "asr_noisy": result.asr_noisy,
         "llm_called": result.brain.get("llm_called"),
         "llm_error": result.brain.get("online_error"),
         "llm_interpretation": result.brain.get("llm_interpretation"),
+        "llm_uncertain": result.brain.get("llm_uncertain"),
         "llm_raw_response": result.brain.get("llm_raw_response"),
         "llm_translation": result.brain.get("llm_translation"),
         "brain": result.brain,

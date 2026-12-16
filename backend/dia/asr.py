@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,101 @@ import torch
 
 from .audio import prepare_asr_audio, split_on_silence
 from .config import SETTINGS
+
+# Mots fréquents pour scorer une hypothèse wol / fra (choix d'adaptateur).
+_WOLOF_HINTS = {
+    "lan", "mooy", "moo", "nanga", "def", "naka", "nakamu", "waaw", "wao",
+    "salaam", "aleekum", "mangi", "maa", "ngi", "yaw", "kan", "senegal",
+    "senegaal", "dakar", "ceeb", "jën", "jen", "tog", "naam", "ñaam", "fukk",
+    "benn", "ñaar", "jërëjëf", "jerejef", "dia", "wolof", "rekk", "loolu",
+    "xam", "laaj", "wax", "dimbali",
+}
+_FRENCH_HINTS = {
+    "quel", "quelle", "est", "le", "la", "les", "un", "une", "des", "du",
+    "plat", "plus", "celebre", "célèbre", "senegal", "sénégal", "combien",
+    "jours", "jour", "semaine", "capitale", "monnaie", "comment", "ca", "va",
+    "president", "président", "qui", "quoi", "pourquoi", "dans", "une",
+}
+
+# Collages CTC fréquents → segmentation plus lisible pour le LLM.
+_GLUED_WORD_FIXES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\blanmoey\b", re.I), "lan mooy"),
+    (re.compile(r"\blanmooy\b", re.I), "lan mooy"),
+    (re.compile(r"\blanmoy\b", re.I), "lan mooy"),
+    (re.compile(r"\blanla\b", re.I), "lan la"),
+    (re.compile(r"\bnangadef\b", re.I), "nanga def"),
+    (re.compile(r"\bnakamu\b", re.I), "naka mu"),
+    (re.compile(r"\bnakangadef\b", re.I), "naka nga def"),
+    (re.compile(r"\bmaangi\b", re.I), "maa ngi"),
+    (re.compile(r"\bkannga\b", re.I), "kan nga"),
+    (re.compile(r"\bbigene\b", re.I), "bu gën"),
+    (re.compile(r"\bbugen\b", re.I), "bu gën"),
+]
+
+
+def normalize_asr_text(text: str) -> str:
+    """Nettoie une hypothèse CTC : répétitions, collages, espaces."""
+    t = unicodedata.normalize("NFC", text or "")
+    t = re.sub(r"(.)\1{2,}", r"\1\1", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    for pat, repl in _GLUED_WORD_FIXES:
+        t = pat.sub(repl, t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _lexicon_hit_ratio(text: str, language: str) -> float:
+    tokens = re.findall(r"[a-zàâäéèêëïîôùûüçñŋëó]{2,}", (text or "").lower())
+    if not tokens:
+        return 0.0
+    vocab = _FRENCH_HINTS if language == "fra" else _WOLOF_HINTS
+    hits = 0
+    for tok in tokens:
+        if tok in vocab or any(len(v) >= 4 and v in tok for v in vocab):
+            hits += 1
+    return hits / len(tokens)
+
+
+def _log_softmax(x: np.ndarray) -> np.ndarray:
+    x = x - np.max(x, axis=-1, keepdims=True)
+    return x - np.log(np.exp(x).sum(axis=-1, keepdims=True) + 1e-12)
+
+
+def _frame_confidence(log_probs: np.ndarray, blank_id: int) -> tuple[float, float]:
+    """Confiance hors-blancs CTC (les blancs sont trop « faciles » et faussent la moyenne)."""
+    if log_probs.size == 0:
+        return 0.0, 0.0
+    max_ids = log_probs.argmax(axis=1)
+    max_p = np.exp(log_probs.max(axis=1))
+    non_blank = max_ids != int(blank_id)
+    if not np.any(non_blank):
+        return 0.0, 0.0
+    conf = float(max_p[non_blank].mean())
+    clarity = float((max_p[non_blank] >= 0.55).mean())
+    return conf, clarity
+
+
+def estimate_asr_noise(
+    text: str,
+    confidence: float | None,
+    clarity: float | None,
+) -> bool:
+    """Heuristique : transcription trop tordue pour une réponse factuelle sûre."""
+    tokens = [t for t in (text or "").split() if t]
+    if not tokens:
+        return True
+    if confidence is not None and confidence < 0.50:
+        return True
+    if clarity is not None and clarity < 0.45:
+        return True
+    long_glued = sum(1 for t in tokens if len(t) >= 10 and " " not in t)
+    wol_hits = _lexicon_hit_ratio(text, "wol")
+    fra_hits = _lexicon_hit_ratio(text, "fra")
+    best_hits = max(wol_hits, fra_hits)
+    if best_hits <= 0.15 and len(tokens) >= 4:
+        return True
+    if long_glued >= 2 and best_hits < 0.35:
+        return True
+    return False
 
 
 @dataclass
@@ -66,6 +162,12 @@ class MmsAsr:
         self.beam_width = max(1, int(beam_width))
         # Dernières métadonnées de transcription (utiles pour le diagnostic/UI)
         self.last_confidence: float | None = None
+        self.last_clarity: float | None = None
+        self.last_noisy: bool = False
+        self.last_raw_text: str = ""
+        self.last_alt_transcript: str | None = None
+        self.last_alt_language: str | None = None
+        self.last_decode_language: str | None = None
         self.last_segments: int = 0
         self.last_raw_duration_s: float = 0.0
         self.last_trimmed_duration_s: float = 0.0
@@ -180,9 +282,69 @@ class MmsAsr:
         best_prefix = max(
             beam.items(), key=lambda kv: float(np.logaddexp(kv[1][0], kv[1][1]))
         )[0]
-        # Confiance : probabilité moyenne du meilleur token par trame.
-        confidence = float(np.exp(log_probs.max(axis=1)).mean()) if t_steps else 0.0
-        return list(best_prefix), confidence
+        conf, _clarity = _frame_confidence(log_probs, blank_id)
+        return list(best_prefix), conf
+
+    def _set_language_adapter(self, language: str) -> None:
+        self.processor.tokenizer.set_target_lang(language)
+        self.model.load_adapter(language)
+        self.language = language
+
+    def _decode_segments(
+        self,
+        segments: list[np.ndarray],
+        language: str,
+        blank_id: int,
+        device: str,
+        blank_bias: float = 0.35,
+    ) -> tuple[str, float, float]:
+        """Décode une liste de segments déjà prétraités avec un adaptateur donné."""
+        self._set_language_adapter(language)
+        pieces: list[str] = []
+        confidences: list[float] = []
+        clarities: list[float] = []
+
+        for seg in segments:
+            if seg.size < int(0.08 * 16000):
+                continue
+            inputs = self.processor(
+                seg, sampling_rate=16000, return_tensors="pt", return_attention_mask=True
+            )
+            inputs = {k: v.to(device) for k, v in inputs.items()}
+            with torch.no_grad():
+                logits = self.model(**inputs).logits
+            log_probs = torch.log_softmax(logits.float(), dim=-1)[0].cpu().numpy()
+            if blank_bias:
+                biased = log_probs.copy()
+                biased[:, blank_id] += float(blank_bias)
+                log_probs = _log_softmax(biased)
+
+            if self.beam_width > 1:
+                try:
+                    ids, _ = self._ctc_prefix_beam_search(
+                        log_probs, blank_id=blank_id, beam_width=self.beam_width
+                    )
+                    text = self._decode_ids(ids)
+                except Exception:  # noqa: BLE001 — repli glouton sûr
+                    text = self._decode_ids(log_probs.argmax(axis=-1).tolist())
+            else:
+                text = self._decode_ids(log_probs.argmax(axis=-1).tolist())
+
+            conf, clarity = _frame_confidence(log_probs, blank_id)
+            if text:
+                pieces.append(text)
+                confidences.append(conf)
+                clarities.append(clarity)
+
+        raw = re.sub(r"\s+", " ", " ".join(pieces)).strip()
+        mean_conf = float(np.mean(confidences)) if confidences else 0.0
+        mean_clarity = float(np.mean(clarities)) if clarities else 0.0
+        return raw, mean_conf, mean_clarity
+
+    @staticmethod
+    def _hypothesis_score(text: str, language: str, conf: float, clarity: float) -> float:
+        lex = _lexicon_hit_ratio(text, language)
+        return 0.45 * conf + 0.25 * clarity + 0.30 * lex
 
     def transcribe(self, audio_16k: np.ndarray) -> tuple[str, float]:
         if self.model is None or self.processor is None:
@@ -193,54 +355,66 @@ class MmsAsr:
         self.last_raw_duration_s = len(raw) / 16000.0
         prepared = prepare_asr_audio(raw, samplerate=16000)
         self.last_trimmed_duration_s = len(prepared) / 16000.0
-        segments = split_on_silence(prepared, samplerate=16000, max_segment_s=14.0)
+        segments = split_on_silence(prepared, samplerate=16000, max_segment_s=12.0)
         self.last_segments = len(segments)
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
         blank_id = int(getattr(self.model.config, "pad_token_id", 0) or 0)
-        pieces: list[str] = []
-        confidences: list[float] = []
+        original_lang = self.language or "wol"
+        requested = original_lang
 
-        for seg in segments:
-            if seg.size < int(0.05 * 16000):
-                continue
-            inputs = self.processor(
-                seg, sampling_rate=16000, return_tensors="pt", return_attention_mask=True
-            )
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                logits = self.model(**inputs).logits
-            log_probs = torch.log_softmax(logits.float(), dim=-1)[0].cpu().numpy()
+        primary_raw, p_conf, p_clarity = self._decode_segments(
+            segments, requested, blank_id, device
+        )
+        primary_text = normalize_asr_text(primary_raw)
+        self.last_raw_text = primary_raw
 
-            if self.beam_width > 1:
-                try:
-                    ids, conf = self._ctc_prefix_beam_search(
-                        log_probs, blank_id=blank_id, beam_width=self.beam_width
+        alt_text = None
+        alt_lang = None
+        alt_adapter = "fra" if original_lang == "wol" else ("wol" if original_lang == "fra" else None)
+        adapter_file = self.model_dir / f"adapter.{alt_adapter}.safetensors" if alt_adapter else None
+        if alt_adapter and adapter_file is not None and adapter_file.exists():
+            try:
+                alt_raw, a_conf, a_clarity = self._decode_segments(
+                    segments, alt_adapter, blank_id, device
+                )
+                alt_norm = normalize_asr_text(alt_raw)
+                p_score = self._hypothesis_score(primary_text, original_lang, p_conf, p_clarity)
+                a_score = self._hypothesis_score(alt_norm, alt_adapter, a_conf, a_clarity)
+                if alt_norm and a_score > p_score + 0.06:
+                    alt_text, alt_lang = primary_text, original_lang
+                    primary_text, requested, p_conf, p_clarity = (
+                        alt_norm, alt_adapter, a_conf, a_clarity
                     )
-                    text = self._decode_ids(ids)
-                except Exception:  # noqa: BLE001 — repli glouton sûr
-                    ids = log_probs.argmax(axis=-1).tolist()
-                    text = self._decode_ids(ids)
-                    conf = float(np.exp(log_probs.max(axis=1)).mean())
-            else:
-                ids = log_probs.argmax(axis=-1).tolist()
-                text = self._decode_ids(ids)
-                conf = float(np.exp(log_probs.max(axis=1)).mean())
+                elif alt_norm:
+                    alt_text, alt_lang = alt_norm, alt_adapter
+            except Exception:  # noqa: BLE001
+                alt_text, alt_lang = None, None
+            finally:
+                try:
+                    self._set_language_adapter(original_lang)
+                except Exception:  # noqa: BLE001
+                    pass
 
-            if text:
-                pieces.append(text)
-                confidences.append(conf)
-
-        full_text = " ".join(pieces)
-        full_text = re.sub(r"\s+", " ", full_text).strip()
-        self.last_confidence = round(float(np.mean(confidences)), 4) if confidences else 0.0
-        return full_text, time.time() - t0
+        self.last_alt_transcript = alt_text
+        self.last_alt_language = alt_lang
+        self.last_decode_language = requested
+        self.last_confidence = round(p_conf, 4)
+        self.last_clarity = round(p_clarity, 4)
+        self.last_noisy = estimate_asr_noise(primary_text, p_conf, p_clarity)
+        return primary_text, time.time() - t0
 
     def unload(self) -> None:
         self.processor = None
         self.model = None
         self.language = None
         self.last_confidence = None
+        self.last_clarity = None
+        self.last_noisy = False
+        self.last_raw_text = ""
+        self.last_alt_transcript = None
+        self.last_alt_language = None
+        self.last_decode_language = None
         self.last_segments = 0
         gc.collect()
         if torch.cuda.is_available():

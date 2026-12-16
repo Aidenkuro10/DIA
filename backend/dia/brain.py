@@ -44,6 +44,8 @@ class BrainResult:
     llm_interpretation: str | None = None
     llm_french_answer: str | None = None
     llm_translation: str | None = None
+    asr_noisy: bool = False
+    llm_uncertain: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -119,6 +121,17 @@ def _contains_word(text: str, words: tuple[str, ...]) -> bool:
     return any(w in tokens for w in words)
 
 
+_REPEAT_MARKERS = (
+    "waxaat", "degguma", "dégguma", "repet", "répét", "repete", "répète",
+    "baal ma", "pas compris", "reformul", "plus lentement",
+)
+
+
+def _looks_like_repeat_request(text: str) -> bool:
+    t = (text or "").lower()
+    return any(m in t for m in _REPEAT_MARKERS)
+
+
 GREETING_KEYWORDS = [
     "salaam", "salam", "assalam", "aleekum", "alekum", "bonjour", "salut",
     "bonsoir", "hello", "hi", "coucou", "salama", "wao", "waaw", "waw",
@@ -189,6 +202,7 @@ class ConversationBrain:
         self._last_llm_french_answer: str | None = None
         self._last_llm_translation: str | None = None
         self._llm_called: bool = False
+        self._last_llm_uncertain: bool = False
         # Mémoire courte de conversation (évite de répéter le même échec en boucle)
         self._last_intent: str | None = None
         self._unknown_count: int = 0
@@ -306,6 +320,8 @@ class ConversationBrain:
         lang: str,
         input_language: str = "wol",
         asr_confidence: float | None = None,
+        asr_clarity: float | None = None,
+        asr_noisy: bool = False,
     ) -> str | None:
         """Analyse la transcription (même bruitée), raisonne et formule en wolof.
 
@@ -318,13 +334,18 @@ class ConversationBrain:
         self._last_llm_interpretation = None
         self._last_llm_french_answer = None
         self._last_llm_translation = None
+        self._last_llm_uncertain = False
         self._llm_called = True
 
         conf_note = ""
         if asr_confidence is not None:
-            conf_note = (
-                f"\nScore de confiance ASR : {float(asr_confidence):.2f} "
-                "(peut être bas : la transcription est probablement approximative)."
+            conf_note += f"\nConfiance ASR (hors blancs CTC) : {float(asr_confidence):.2f}."
+        if asr_clarity is not None:
+            conf_note += f"\nClarté des trames parlées : {float(asr_clarity):.2f}."
+        if asr_noisy:
+            conf_note += (
+                "\nSignal interne : transcription jugée TRÈS BRUITÉE. "
+                "En cas de doute sur le SUJET, demande de répéter — n'invente pas."
             )
 
         target_label = {
@@ -334,27 +355,34 @@ class ConversationBrain:
         }.get(lang, "wolof")
 
         system_prompt = (
-            "Tu es Dia, assistante vocale intelligente pour le Sénégal. "
-            "Tu reçois une transcription brute d'ASR en wolof (souvent déformée orthographiquement, "
-            "sans ponctuation, avec des mots collés ou mal reconnus). "
-            "Ta mission :\n"
-            "1) COMPRENDRE l'intention réelle de l'utilisateur malgré les erreurs ASR "
-            "(ex. « wao ja nakamu loydav yaw yaykan » = « Waw Dia, naka mu def ? Yaw yaay kan ? »).\n"
-            "2) RAISONNER et trouver la bonne réponse factuelle ou conversationnelle "
-            "(ex. capitale du Sénégal = Dakar ; si on demande comment va Dia, réponds naturellement).\n"
-            f"3) FORMULER la réponse finale en {target_label}, courte, claire, naturelle, "
-            "1 à 2 phrases maximum, adaptée à une lecture par synthèse vocale (pas de listes, "
-            "pas d'emoji, pas de markdown). En wolof, utilise une orthographe propre "
-            "(ë, à, ñ, ŋ) et des formes naturelles comme « jërëjëf », « Maa ngi fi rekk », « nanga def ».\n"
-            "Ne prétends pas être humaine. Ne donne jamais de conseil médical, juridique ou financier "
-            "détaillé : dis simplement de consulter une personne compétente.\n"
-            "Réponds STRICTEMENT en JSON valide avec ces clés :\n"
-            '{"interpretation": "ce que l\'utilisateur veut dire, en français", '
-            '"reponse_fr": "la réponse factuelle claire en français", '
-            '"reponse_wolof": "la réponse finale naturelle en wolof (1-2 phrases)"}'
+            "Tu es Dia, assistante vocale pour le Sénégal. "
+            "Tu reçois une transcription ASR brute (wolof ou français), souvent déformée : "
+            "mots collés, lettres inventées, langue forcée par le mauvais adaptateur.\n"
+            "Règles strictes :\n"
+            "1) N'interprète une question que si AU MOINS DEUX indices lexicaux étayent le MÊME sujet "
+            "(ex. nourriture : ñaam/ceeb/plat/tog ; calendrier : jour/semaine/fukk ; politique : njiit/président). "
+            "Un seul mot clair comme « senegal » NE SUFFIT PAS.\n"
+            "2) Si la transcription est trop tordue pour identifier le sujet avec certitude, "
+            "tu DOIS demander poliment de répéter. INTERDIT d'inventer une question hors sujet "
+            "(ex. répondre « le président est Bassirou Diomaye Faye » alors que l'audio parlait d'un plat "
+            "ou d'un nombre de jours). Mieux vaut redemander que de se tromper de sujet.\n"
+            "3) Tu PEUX corriger des erreurs ASR légères quand le sujet est clair "
+            "(« lan mooy » = « lan mooy / quel est », « nakamu » = « naka mu def »).\n"
+            f"4) Réponse finale en {target_label}, 1 à 2 phrases, pour synthèse vocale "
+            "(pas de listes, pas d'emoji, pas de markdown). Wolof : orthographe propre "
+            "(ë, à, ñ, ŋ), « jërëjëf », « Maa ngi fi rekk ».\n"
+            "5) Pas de conseil médical, juridique ou financier détaillé.\n"
+            "Réponds STRICTEMENT en JSON valide :\n"
+            '{"interpretation": "ce que l\'utilisateur veut dire, en français '
+            '(ou: sujet illisible)", '
+            '"confiance_interpretation": 0.0, '
+            '"incertain": true, '
+            '"reponse_fr": "réponse factuelle OU demande de répétition en français", '
+            '"reponse_wolof": "réponse naturelle en wolof (1-2 phrases), '
+            'ou demande polie de répéter"}'
         )
         user_content = (
-            f"Langue ASR détectée : {input_language}.{conf_note}\n"
+            f"Langue demandée à l'ASR : {input_language}.{conf_note}\n"
             f"Transcription brute de l'utilisateur :\n\"\"\"{text}\"\"\""
         )
 
@@ -375,14 +403,28 @@ class ConversationBrain:
             interp = str(data.get("interpretation") or "").strip()
             answer_fr = str(data.get("reponse_fr") or "").strip()
             answer_wol = str(data.get("reponse_wolof") or "").strip()
+            try:
+                interp_conf = float(data.get("confiance_interpretation", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                interp_conf = 1.0
+            incertain_flag = bool(data.get("incertain"))
             self._last_llm_interpretation = interp or None
             self._last_llm_french_answer = answer_fr or None
             self._last_llm_translation = answer_wol or None
-            # Réponse destinée à la voix : wolof en priorité, sinon réponse française.
+
+            looks_like_repeat = _looks_like_repeat_request(answer_wol + " " + answer_fr)
+            self._last_llm_uncertain = bool(
+                incertain_flag or interp_conf < 0.55 or asr_noisy and interp_conf < 0.75
+                or looks_like_repeat
+            )
+            if self._last_llm_uncertain and not looks_like_repeat:
+                # Sujet trop flou : on n'utilise pas une réponse factuelle hors-sujet.
+                return None
+
             if lang == "wol":
                 final = answer_wol or answer_fr
             elif lang == "eng":
-                final = answer_wol if not answer_fr else answer_fr
+                final = answer_fr or answer_wol
             else:
                 final = answer_fr or answer_wol
             if final:
@@ -456,6 +498,11 @@ class ConversationBrain:
                 "fra": "Désolée, je ne comprends toujours pas. Dites-moi par exemple « nanga def », « qui es-tu », ou posez une question simple.",
                 "eng": "Sorry, I still cannot understand. Try saying hello, asking who I am, or a simple question.",
             },
+            "repeat": {
+                "wol": "Baal ma, dégguma sa laaj bu baax. Waxaat ma ndank ndank, ndax ma tontu la bu jub.",
+                "fra": "Pardon, je n'ai pas bien compris la question. Pouvez-vous répéter plus lentement ?",
+                "eng": "Sorry, I did not catch that clearly. Could you repeat a bit more slowly?",
+            },
         }
         # Langues locales sans gabarits propres -> français en attendant la rédaction
         out_lang = lang if lang in RESPONSE_LANGS else "fra"
@@ -467,11 +514,19 @@ class ConversationBrain:
         text: str,
         input_language: str = "wol",
         asr_confidence: float | None = None,
+        asr_clarity: float | None = None,
+        asr_noisy: bool | None = None,
     ) -> BrainResult:
         cleaned = (text or "").strip()
         out_lang = self.detect_output_language(cleaned, input_language)
         tpl = self._templates(out_lang)
         self._llm_called = False
+        self._last_llm_uncertain = False
+        if asr_noisy is None:
+            from .asr import estimate_asr_noise
+
+            asr_noisy = estimate_asr_noise(cleaned, asr_confidence, asr_clarity)
+        asr_noisy = bool(asr_noisy)
 
         if not cleaned:
             return BrainResult(
@@ -558,13 +613,38 @@ class ConversationBrain:
                 needs_human=False, source="regles_locales", input_language=input_language,
             )
 
+        def _llm_fields() -> dict[str, Any]:
+            return {
+                "llm_called": True,
+                "llm_raw_response": self._last_llm_raw,
+                "llm_interpretation": self._last_llm_interpretation,
+                "llm_french_answer": self._last_llm_french_answer,
+                "llm_translation": self._last_llm_translation,
+                "asr_noisy": asr_noisy,
+                "llm_uncertain": self._last_llm_uncertain,
+            }
+
         def _llm_result() -> BrainResult | None:
             llm_answer = self._query_llm(
                 cleaned,
                 out_lang,
                 input_language=input_language,
                 asr_confidence=asr_confidence,
+                asr_clarity=asr_clarity,
+                asr_noisy=asr_noisy,
             )
+            if self._last_llm_uncertain:
+                self._last_intent = "demande_repetition"
+                self._unknown_count = 0
+                return BrainResult(
+                    text=llm_answer or tpl["repeat"],
+                    language=out_lang,
+                    intent="demande_repetition",
+                    needs_human=False,
+                    source="llm_en_ligne",
+                    input_language=input_language,
+                    **_llm_fields(),
+                )
             if not llm_answer:
                 return None
             self._last_intent = "question_ouverte"
@@ -572,11 +652,7 @@ class ConversationBrain:
             return BrainResult(
                 text=llm_answer, language=out_lang, intent="question_ouverte",
                 needs_human=False, source="llm_en_ligne", input_language=input_language,
-                llm_called=True,
-                llm_raw_response=self._last_llm_raw,
-                llm_interpretation=self._last_llm_interpretation,
-                llm_french_answer=self._last_llm_french_answer,
-                llm_translation=self._last_llm_translation,
+                **_llm_fields(),
             )
 
         # 2a) Règle locale exacte -> réponse immédiate
@@ -636,4 +712,6 @@ class ConversationBrain:
             llm_interpretation=self._last_llm_interpretation,
             llm_french_answer=self._last_llm_french_answer,
             llm_translation=self._last_llm_translation,
+            asr_noisy=asr_noisy,
+            llm_uncertain=self._last_llm_uncertain,
         )

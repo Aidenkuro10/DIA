@@ -37,6 +37,10 @@ class TurnResult:
     total_seconds: float
     online_asr_error: str | None = None
     asr_confidence: float | None = None
+    asr_clarity: float | None = None
+    asr_noisy: bool | None = None
+    asr_raw_text: str | None = None
+    asr_alt_transcript: str | None = None
     asr_trimmed_duration_s: float | None = None
 
 
@@ -70,6 +74,10 @@ class VoiceLoop:
         asr_load_s = 0.0
         asr_infer_s = 0.0
         asr_confidence: float | None = None
+        asr_clarity: float | None = None
+        asr_noisy: bool | None = None
+        asr_raw_text: str | None = None
+        asr_alt_transcript: str | None = None
         asr_trimmed_duration_s: float | None = None
         online_asr_error: str | None = None
         transcript = ""
@@ -97,12 +105,25 @@ class VoiceLoop:
             self.log("      Transcription en cours...")
             transcript, asr_infer_s = self.asr.transcribe(samples)
             asr_confidence = self.asr.last_confidence
+            asr_clarity = self.asr.last_clarity
+            asr_noisy = self.asr.last_noisy
+            asr_raw_text = self.asr.last_raw_text or transcript
+            asr_alt_transcript = self.asr.last_alt_transcript
             asr_trimmed_duration_s = round(self.asr.last_trimmed_duration_s, 2)
             self.log(
                 f"      Transcription obtenue en {asr_infer_s:.1f} s "
-                f"(confiance≈{asr_confidence}, segments={self.asr.last_segments}, "
-                f"audio prétraité={asr_trimmed_duration_s} s)"
+                f"(confiance hors-blancs≈{asr_confidence}, clarté={asr_clarity}, "
+                f"bruitée={'OUI' if asr_noisy else 'non'}, segments={self.asr.last_segments}, "
+                f"audio prétraité={asr_trimmed_duration_s} s, "
+                f"adaptateur choisi={self.asr.last_decode_language})"
             )
+            if asr_raw_text and asr_raw_text != transcript:
+                self.log(f"      CTC brut (avant normalisation) : {asr_raw_text!r}")
+            if asr_alt_transcript:
+                self.log(
+                    f"      Hypothèse alternative "
+                    f"({self.asr.last_alt_language}) : {asr_alt_transcript!r}"
+                )
             asr_engine = self.asr.engine_name
             self.asr.unload()
             self.log("      ASR déchargé (mémoire libérée)")
@@ -114,11 +135,17 @@ class VoiceLoop:
         # ------------------------------------------------------------------
         self.log(f"      Transcription brute transmise au cerveau : {transcript!r}")
         if asr_confidence is not None:
-            self.log(f"      Confiance ASR : {asr_confidence} (non bloquante pour DeepSeek)")
+            self.log(
+                f"      Confiance ASR : {asr_confidence} | clarté={asr_clarity} | "
+                f"bruitée={'OUI' if asr_noisy else 'non'} "
+                "(DeepSeek appelé malgré tout ; sujet incertain → demande de répétition)"
+            )
         brain_result: BrainResult = self.brain.respond(
             transcript,
             input_language=input_language,
             asr_confidence=asr_confidence,
+            asr_clarity=asr_clarity,
+            asr_noisy=asr_noisy,
         )
         self.log(
             f"      Langue de réponse détectée : {brain_result.language} | "
@@ -131,7 +158,10 @@ class VoiceLoop:
             + (f" | erreur : {brain_result.online_error}" if brain_result.online_error else "")
         )
         if brain_result.llm_called and brain_result.llm_interpretation:
-            self.log(f"      Interprétation DeepSeek : {brain_result.llm_interpretation!r}")
+            self.log(
+                f"      Interprétation retenue : {brain_result.llm_interpretation!r}"
+                f" | incertaine={'OUI' if brain_result.llm_uncertain else 'non'}"
+            )
         if brain_result.llm_called and brain_result.llm_french_answer:
             self.log(f"      Réponse factuelle (FR) DeepSeek : {brain_result.llm_french_answer!r}")
         if brain_result.llm_called and brain_result.llm_translation:
@@ -175,6 +205,10 @@ class VoiceLoop:
             f"Entrée audio : {input_audio}\n"
             f"Langue ASR : {input_language}\n"
             f"Confiance ASR : {asr_confidence}\n"
+            f"Clarté ASR : {asr_clarity}\n"
+            f"ASR bruitée : {asr_noisy}\n"
+            f"CTC brut : {asr_raw_text}\n"
+            f"Hypothèse alternative : {asr_alt_transcript}\n"
             f"Transcription brute : {transcript}\n"
             f"DeepSeek appelé : {'OUI' if brain_result.llm_called else 'non'}\n"
             f"Erreur DeepSeek : {brain_result.online_error}\n"
@@ -205,6 +239,10 @@ class VoiceLoop:
             total_seconds=round(total_s, 2),
             online_asr_error=online_asr_error,
             asr_confidence=asr_confidence,
+            asr_clarity=asr_clarity,
+            asr_noisy=asr_noisy,
+            asr_raw_text=asr_raw_text,
+            asr_alt_transcript=asr_alt_transcript,
             asr_trimmed_duration_s=asr_trimmed_duration_s,
         )
 

@@ -36,16 +36,24 @@ def prepare_asr_audio(samples: np.ndarray, samplerate: int = 16000) -> np.ndarra
     """Prétraite un signal pour la reconnaissance vocale (MMS/Wav2Vec2).
 
     - conversion mono float32 et suppression de la composante continue (DC) ;
+    - préaccentuation légère (comme l'entraînement wav2vec) ;
     - détection d'énergie par trames pour rogner les silences trop longs en
       début/fin (sans couper la parole) ;
-    - normalisation douce du niveau (pic ~0,95) pour stabiliser le décodage ;
-    - ajout d'une petite marge de silence de 80 ms au début et à la fin.
+    - normalisation RMS (pas un simple boost de pic, qui amplifie le bruit) ;
+    - marge de silence de 120 ms au début et à la fin.
     """
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     if arr.size == 0:
         return arr
 
     arr = arr - float(np.mean(arr))
+
+    # Préaccentuation : met en avant les consonnes, réduit le rumble bas.
+    if arr.size > 1:
+        pre = np.empty_like(arr)
+        pre[0] = arr[0]
+        pre[1:] = arr[1:] - 0.97 * arr[:-1]
+        arr = pre
 
     # Rogner les silences en début/fin avec un seuil relatif au pic et au bruit.
     frame_len = max(1, int(0.02 * samplerate))
@@ -55,24 +63,24 @@ def prepare_asr_audio(samples: np.ndarray, samplerate: int = 16000) -> np.ndarra
     peak_energy = float(np.max(energies)) if energies.size else 0.0
     if peak_energy > 1e-5:
         noise_floor = float(np.percentile(energies, 10))
-        threshold = max(peak_energy * 0.04, noise_floor * 2.0)
+        threshold = max(peak_energy * 0.05, noise_floor * 2.5, 1e-4)
         voiced = np.where(energies > threshold)[0]
         if voiced.size:
-            start = max(0, int(voiced[0]) * frame_len - int(0.12 * samplerate))
-            end = min(len(arr), int(voiced[-1] + 1) * frame_len + int(0.15 * samplerate))
+            start = max(0, int(voiced[0]) * frame_len - int(0.18 * samplerate))
+            end = min(len(arr), int(voiced[-1] + 1) * frame_len + int(0.22 * samplerate))
             arr = arr[start:end]
 
-    # Normalisation du pic (garde la forme d'onde, évite saturation/faiblesse).
+    # Normalisation RMS : cible ~0,12, plafonne le pic à 0,95.
+    # On n'amplifie pas un signal quasi-silencieux (évite d'inventer des phonèmes).
+    rms = float(np.sqrt(np.mean(arr * arr) + 1e-12)) if arr.size else 0.0
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-    if peak > 1e-6:
-        target_peak = 0.95
-        if peak < target_peak:
-            arr = arr * (target_peak / peak)
-        elif peak > 0.99:
-            arr = arr * (0.95 / peak)
+    if rms > 0.008:
+        gain = min(0.12 / rms, 0.95 / max(peak, 1e-6))
+        arr = arr * float(gain)
+    elif peak > 0.99:
+        arr = arr * (0.95 / peak)
 
-    # Marge de silence (aide le CTC à ne pas coller les phonèmes aux bords).
-    margin = np.zeros(int(0.08 * samplerate), dtype=np.float32)
+    margin = np.zeros(int(0.12 * samplerate), dtype=np.float32)
     return np.concatenate([margin, arr.astype(np.float32), margin])
 
 

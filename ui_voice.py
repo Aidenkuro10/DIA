@@ -236,8 +236,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="voice-status" class="status"></div>
     <div id="voice-result" class="result hidden">
-      <p class="label">Transcription</p>
+      <p class="label">Transcription ASR brute</p>
       <div class="value" id="voice-transcript"></div>
+      <p class="label">Interprétation retenue</p>
+      <div class="value" id="voice-interpretation"></div>
       <p class="label">Réponse de Dia</p>
       <div class="value" id="voice-response"></div>
       <p class="label">Audio de réponse</p>
@@ -378,6 +380,9 @@ function fmtAudioMeta(d) {
   if (d.llm_called) bits.push('IA=DeepSeek' + (d.llm_error ? ' (erreur)' : ''));
   else if (d.response_text) bits.push('IA=règles locales');
   if (d.asr_confidence !== null && d.asr_confidence !== undefined) bits.push('confiance ASR=' + d.asr_confidence);
+  if (d.asr_clarity !== null && d.asr_clarity !== undefined) bits.push('clarté=' + d.asr_clarity);
+  if (d.asr_noisy) bits.push('ASR bruitée');
+  if (d.llm_uncertain) bits.push('interprétation incertaine');
   if (d.asr_engine) bits.push('ASR=' + d.asr_engine);
   if (d.tts_engine) bits.push('TTS=' + d.tts_engine);
   if (d.timings && d.timings.total_s !== undefined) bits.push('total=' + d.timings.total_s + ' s');
@@ -406,6 +411,7 @@ async function sendVoiceBlob(blob) {
     if (j.status !== 'success') throw new Error(j.error || 'Erreur du handler');
     $('voice-result').classList.remove('hidden');
     $('voice-transcript').textContent = j.transcript || '—';
+    $('voice-interpretation').textContent = j.llm_interpretation || '—';
     $('voice-response').textContent = j.response_text || '—';
     $('voice-meta').innerHTML = fmtAudioMeta(j) + '<span class="pill">aller-retour ' + ((performance.now() - started) / 1000).toFixed(1) + ' s</span>';
     playBase64Audio('voice-audio', j.audio_base64);
