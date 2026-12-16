@@ -223,6 +223,21 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         audio_raw = inp.get("audio_base64") or inp.get("audio")
         has_audio = bool(audio_raw)
 
+        if mode == "ping":
+            return {
+                "status": "success",
+                "mode": "ping",
+                "message": "pong",
+                "model_root": str(SETTINGS.models_dir),
+                "models_present": {
+                    "xtts_config": SETTINGS.xtts_model_config.exists(),
+                    "xtts_checkpoint": SETTINGS.xtts_model_checkpoint.exists(),
+                    "xtts_vocab": SETTINGS.xtts_vocab.exists(),
+                    "xtts_reference_audio": SETTINGS.xtts_reference_audio.exists(),
+                    "mms_asr_dir": SETTINGS.model_asr_mms.exists(),
+                },
+            }
+
         if mode == "tts" or (has_text and not mode):
             return _handle_tts(inp)
 
@@ -239,7 +254,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
 
         raise ValueError(
             "Requête vide. Fournissez 'text' (TTS wolof) ou 'mode' parmi "
-            "'tts', 'asr', 'voice' avec 'audio_base64'."
+            "'tts', 'asr', 'voice', 'ping' avec 'audio_base64'."
         )
     except Exception as exc:  # noqa: BLE001 — réponse d'erreur structurée pour RunPod
         traceback.print_exc()
