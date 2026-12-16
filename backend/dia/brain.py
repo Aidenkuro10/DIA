@@ -124,6 +124,8 @@ def _contains_word(text: str, words: tuple[str, ...]) -> bool:
 _REPEAT_MARKERS = (
     "waxaat", "degguma", "dégguma", "repet", "répét", "repete", "répète",
     "baal ma", "pas compris", "reformul", "plus lentement",
+    "trop brute", "trop bruit", "aucun sujet", "sujet illisible",
+    "deux indices", "pas assez clair", "identifier avec certitude",
 )
 
 
@@ -344,8 +346,9 @@ class ConversationBrain:
             conf_note += f"\nClarté des trames parlées : {float(asr_clarity):.2f}."
         if asr_noisy:
             conf_note += (
-                "\nSignal interne : transcription jugée TRÈS BRUITÉE. "
-                "En cas de doute sur le SUJET, demande de répéter — n'invente pas."
+                "\nSignal interne : transcription ASR approximative. "
+                "Si une intention plausible se dégage (plat, capitale, salutations, etc.), "
+                "réponds directement. Ne demande de répéter que si aucun sens n'est exploitable."
             )
 
         target_label = {
@@ -358,16 +361,19 @@ class ConversationBrain:
             "Tu es Dia, assistante vocale pour le Sénégal. "
             "Tu reçois une transcription ASR brute (wolof ou français), souvent déformée : "
             "mots collés, lettres inventées, langue forcée par le mauvais adaptateur.\n"
-            "Règles strictes :\n"
-            "1) N'interprète une question que si AU MOINS DEUX indices lexicaux étayent le MÊME sujet "
-            "(ex. nourriture : ñaam/ceeb/plat/tog ; calendrier : jour/semaine/fukk ; politique : njiit/président). "
-            "Un seul mot clair comme « senegal » NE SUFFIT PAS.\n"
-            "2) Si la transcription est trop tordue pour identifier le sujet avec certitude, "
-            "tu DOIS demander poliment de répéter. INTERDIT d'inventer une question hors sujet "
-            "(ex. répondre « le président est Bassirou Diomaye Faye » alors que l'audio parlait d'un plat "
-            "ou d'un nombre de jours). Mieux vaut redemander que de se tromper de sujet.\n"
-            "3) Tu PEUX corriger des erreurs ASR légères quand le sujet est clair "
-            "(« lan mooy » = « lan mooy / quel est », « nakamu » = « naka mu def »).\n"
+            "Règles :\n"
+            "1) Si tu peux raisonnablement deviner l'intention (même avec une ASR approximative), "
+            "RÉPONDS directement, de façon concise. Exemples à accepter : "
+            "« lanmoytog bugana … senégal » → plat le plus célèbre du Sénégal (ceebu jën) ; "
+            "« lan mooy tog / bu gën / senegal » → cuisine ; "
+            "« naka mu def » / « nakamu » → comment ça va ; "
+            "capitale / péyu / Dakar ; jours / semaine / fukk. "
+            "Un indice fort + le contexte Sénégal suffit. N'exige pas deux mots parfaitement clairs.\n"
+            "2) Demande de répéter SEULEMENT si la transcription est vide, du vrai charabia, "
+            "ou sans aucun sens exploitable (aucun sujet plausible). "
+            "INTERDIT d'inventer un autre sujet (ex. président alors que ça parle de nourriture).\n"
+            "3) Tu peux recoller/corriger l'ASR : lanmoy/lanmooy = lan mooy ; tog = plat/cuisiner ; "
+            "bugana/bigene = bu gën ; nakamu = naka mu def.\n"
             f"4) Réponse finale en {target_label}, 1 à 2 phrases, pour synthèse vocale "
             "(pas de listes, pas d'emoji, pas de markdown). Wolof : orthographe propre "
             "(ë, à, ñ, ŋ), « jërëjëf », « Maa ngi fi rekk ».\n"
@@ -376,10 +382,9 @@ class ConversationBrain:
             '{"interpretation": "ce que l\'utilisateur veut dire, en français '
             '(ou: sujet illisible)", '
             '"confiance_interpretation": 0.0, '
-            '"incertain": true, '
+            '"incertain": false, '
             '"reponse_fr": "réponse factuelle OU demande de répétition en français", '
-            '"reponse_wolof": "réponse naturelle en wolof (1-2 phrases), '
-            'ou demande polie de répéter"}'
+            '"reponse_wolof": "réponse naturelle en wolof (1-2 phrases)"}'
         )
         user_content = (
             f"Langue demandée à l'ASR : {input_language}.{conf_note}\n"
@@ -413,12 +418,16 @@ class ConversationBrain:
             self._last_llm_translation = answer_wol or None
 
             looks_like_repeat = _looks_like_repeat_request(answer_wol + " " + answer_fr)
+            has_factual = bool(answer_wol or answer_fr) and not looks_like_repeat
+            # On ne bloque que le vrai charabia : pas de réponse factuelle, ou
+            # le modèle demande lui-même de répéter. Une intention plausible
+            # (même si asr_noisy / incertain) doit passer.
             self._last_llm_uncertain = bool(
-                incertain_flag or interp_conf < 0.55 or asr_noisy and interp_conf < 0.75
-                or looks_like_repeat
+                looks_like_repeat
+                or (incertain_flag and not has_factual)
+                or (interp_conf < 0.30 and not has_factual)
             )
             if self._last_llm_uncertain and not looks_like_repeat:
-                # Sujet trop flou : on n'utilise pas une réponse factuelle hors-sujet.
                 return None
 
             if lang == "wol":

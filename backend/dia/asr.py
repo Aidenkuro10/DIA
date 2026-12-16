@@ -35,6 +35,8 @@ _FRENCH_HINTS = {
 _GLUED_WORD_FIXES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\blanmoey\b", re.I), "lan mooy"),
     (re.compile(r"\blanmooy\b", re.I), "lan mooy"),
+    (re.compile(r"\blanmoytog\b", re.I), "lan mooy tog"),
+    (re.compile(r"\blanmooytog\b", re.I), "lan mooy tog"),
     (re.compile(r"\blanmoy\b", re.I), "lan mooy"),
     (re.compile(r"\blanla\b", re.I), "lan la"),
     (re.compile(r"\bnangadef\b", re.I), "nanga def"),
@@ -43,6 +45,7 @@ _GLUED_WORD_FIXES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmaangi\b", re.I), "maa ngi"),
     (re.compile(r"\bkannga\b", re.I), "kan nga"),
     (re.compile(r"\bbigene\b", re.I), "bu gën"),
+    (re.compile(r"\bbugana\b", re.I), "bu gën a"),
     (re.compile(r"\bbugen\b", re.I), "bu gën"),
 ]
 
