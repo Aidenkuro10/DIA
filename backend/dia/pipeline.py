@@ -1,0 +1,219 @@
+"""Boucle vocale complète DIA : audio entrant -> ASR -> réponse -> audio sortant.
+
+Gestion mémoire : sur cette machine (7,8 Go RAM, CPU), MMS-1B et xTTS ne tiennent pas
+simultanément en mémoire. Les modèles sont donc chargés séquentiellement par étape puis
+déchargés (`unload` + gc) entre l'ASR, le cerveau et la synthèse vocale.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from .asr import MmsAsr, OnlineAsr
+from .audio import load_wav, save_wav, wav_stats
+from .brain import ConversationBrain, BrainResult
+from .config import SETTINGS
+from .tts import MmsTts, XttsWolofTts
+
+
+@dataclass
+class TurnResult:
+    timestamp: str
+    input_audio: str
+    input_language: str
+    transcript: str
+    asr_engine: str
+    asr_seconds: dict[str, float]
+    brain: dict[str, Any]
+    tts_engine: str
+    tts_seconds: dict[str, float]
+    output_audio: str
+    output_stats: dict[str, Any]
+    total_seconds: float
+    online_asr_error: str | None = None
+
+
+class VoiceLoop:
+    def __init__(self, log: Callable[[str], None] = print) -> None:
+        self.log = log
+        self.brain = ConversationBrain()
+        self.asr = MmsAsr()
+
+    def run_turn(
+        self,
+        input_audio: str | Path,
+        input_language: str = "wol",
+        output_dir: str | Path | None = None,
+    ) -> TurnResult:
+        """Exécute un tour complet sur un fichier audio WAV réel."""
+        t_start = time.time()
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        out_dir = Path(output_dir) if output_dir else (SETTINGS.outputs_dir / "turns")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # ------------------------------------------------------------------
+        # 1) Entrée audio -> compréhension (ASR local)
+        # ------------------------------------------------------------------
+        self.log(f"\n[1/4] Entrée audio : {input_audio}")
+        samples, sr, source_duration = load_wav(input_audio, target_sr=16000)
+        self.log(
+            f"      Audio chargé : {source_duration:.2f} s, rééchantillonné à {sr} Hz mono, "
+            f"{len(samples)} échantillons"
+        )
+        asr_load_s = 0.0
+        asr_infer_s = 0.0
+        online_asr_error: str | None = None
+        transcript = ""
+        asr_engine = ""
+
+        if SETTINGS.asr_online_configured:
+            online_asr = OnlineAsr()
+            self.log(f"      Tentative ASR en ligne : {online_asr.engine_name}...")
+            try:
+                transcript, asr_infer_s = online_asr.transcribe_file(input_audio, input_language)
+                asr_engine = online_asr.engine_name
+                self.log(f"      ASR en ligne OK en {asr_infer_s:.1f} s")
+            except Exception as exc:  # noqa: BLE001
+                online_asr_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+                self.log(f"      ASR en ligne indisponible : {online_asr_error}")
+                self.log("      → repli sur l'ASR local MMS-1B-ALL")
+
+        if not transcript:
+            self.log(
+                f"      Chargement ASR : {self.asr.engine_name} (adaptateur='{input_language}')... "
+                "(peut prendre ~15-60 s sur CPU)"
+            )
+            asr_load_s = self.asr.load(input_language)
+            self.log(f"      ASR chargé en {asr_load_s:.1f} s")
+            self.log("      Transcription en cours...")
+            transcript, asr_infer_s = self.asr.transcribe(samples)
+            self.log(f"      Transcription obtenue en {asr_infer_s:.1f} s")
+            asr_engine = self.asr.engine_name
+            self.asr.unload()
+            self.log("      ASR déchargé (mémoire libérée)")
+
+        self.log(f"\n[2/4] Texte compris ({input_language}) : {transcript!r}")
+
+        # ------------------------------------------------------------------
+        # 2) Génération de la réponse (cerveau local)
+        # ------------------------------------------------------------------
+        brain_result: BrainResult = self.brain.respond(transcript, input_language=input_language)
+        self.log(
+            f"      Langue de réponse détectée : {brain_result.language} | "
+            f"intention : {brain_result.intent} | "
+            f"source : {brain_result.source} | "
+            f"transfert humain requis : {'OUI' if brain_result.needs_human else 'non'}"
+        )
+        if brain_result.matched_entry:
+            self.log(f"      Entrée de connaissance utilisée : {brain_result.matched_entry}")
+        if brain_result.online_error:
+            self.log(f"      LLM en ligne indisponible : {brain_result.online_error} → repli règles locales")
+        if brain_result.source == "regles_locales" and brain_result.intent in ("inconnu", "transfert_humain"):
+            self.log(
+                "      Réponse de repli honnête : aucun modèle en ligne joignable, "
+                "transfert humain proposé"
+            )
+        self.log(f"      Réponse texte : {brain_result.text!r}")
+
+        # ------------------------------------------------------------------
+        # 3) Sortie audio (TTS local)
+        # ------------------------------------------------------------------
+        self.log(
+            f"\n[3/4] Synthèse vocale (langue de réponse='{brain_result.language}')..."
+        )
+        tts_engine, tts_load_s, wav, wav_sr, tts_infer_s = self._synthesize(brain_result)
+        self.log(f"      TTS chargé en {tts_load_s:.1f} s ({tts_engine})")
+        self.log(f"      Audio généré en {tts_infer_s:.1f} s")
+
+        # ------------------------------------------------------------------
+        # 4) Écriture + rapport
+        # ------------------------------------------------------------------
+        self.log(f"\n[4/4] Sauvegarde...")
+        ts_tag = f"{timestamp}_{input_language}"
+        output_audio = out_dir / f"{ts_tag}_response.wav"
+        save_wav(output_audio, wav, wav_sr)
+        stats = wav_stats(wav, wav_sr)
+        transcript_file = out_dir / f"{ts_tag}_transcript.txt"
+        transcript_file.write_text(
+            f"Entrée audio : {input_audio}\n"
+            f"Langue ASR : {input_language}\n"
+            f"Transcription : {transcript}\n"
+            f"Réponse : {brain_result.text}\n"
+            f"Intention : {brain_result.intent}\n"
+            f"Transfert humain : {'OUI' if brain_result.needs_human else 'non'}\n",
+            encoding="utf-8",
+        )
+
+        total_s = time.time() - t_start
+        result = TurnResult(
+            timestamp=timestamp,
+            input_audio=str(Path(input_audio).resolve()),
+            input_language=input_language,
+            transcript=transcript,
+            asr_engine=asr_engine,
+            asr_seconds={"load": round(asr_load_s, 2), "infer": round(asr_infer_s, 2)},
+            brain=brain_result.to_dict(),
+            tts_engine=tts_engine,
+            tts_seconds={"load": round(tts_load_s, 2), "infer": round(tts_infer_s, 2)},
+            output_audio=str(output_audio.resolve()),
+            output_stats=stats,
+            total_seconds=round(total_s, 2),
+            online_asr_error=online_asr_error,
+        )
+
+        result_file = out_dir / f"{ts_tag}_result.json"
+        result_file.write_text(json.dumps(asdict(result), ensure_ascii=False, indent=2), encoding="utf-8")
+
+        self.log(f"      Audio de réponse : {output_audio}")
+        self.log(
+            f"      Détails audio : {stats['duration_s']} s, {stats['samplerate']} Hz, "
+            f"RMS={stats['rms']} pic={stats['peak']} (signal non silencieux : {stats['non_silent']})"
+        )
+        self.log(f"      Transcription texte : {transcript_file}")
+        self.log(f"      Rapport JSON : {result_file}")
+        self.log(f"\n✅ Tour terminé en {total_s:.1f} s")
+        return result
+
+    def _synthesize(self, brain_result: BrainResult):
+        lang = brain_result.language
+        if lang == "wol":
+            tts: XttsWolofTts | MmsTts = XttsWolofTts()
+            load_s = tts.load()
+            wav, sr, infer_s = tts.synthesize(brain_result.text, language="wol")
+            engine = tts.engine_name
+            tts.unload()
+            self.log("      TTS déchargé (mémoire libérée)")
+            return engine, load_s, wav, sr, infer_s
+
+        if lang in ("fra", "eng"):
+            # xTTS Wolof a hérité des langues de base fr/en (qualité à valider)
+            tts = XttsWolofTts()
+            load_s = tts.load()
+            wav, sr, infer_s = tts.synthesize(brain_result.text, language=lang)
+            engine = tts.engine_name
+            tts.unload()
+            self.log("      TTS déchargé (mémoire libérée)")
+            return engine, load_s, wav, sr, infer_s
+
+        if lang in ("ful", "dyo"):
+            model_dir = SETTINGS.model_tts_mms_ful if lang == "ful" else SETTINGS.model_tts_mms_dyo
+            tts = MmsTts(model_dir, lang)
+            load_s = tts.load()
+            wav, sr, infer_s = tts.synthesize(brain_result.text)
+            engine = tts.engine_name
+            tts.unload()
+            self.log("      TTS déchargé (mémoire libérée)")
+            return engine, load_s, wav, sr, infer_s
+
+        raise ValueError(f"Aucun moteur TTS configuré pour la langue '{lang}'")
+
+
+def run_once(input_audio: str | Path, input_language: str = "wol") -> TurnResult:
+    """Fonction pratique pour un test unique."""
+    loop = VoiceLoop()
+    return loop.run_turn(input_audio, input_language=input_language)

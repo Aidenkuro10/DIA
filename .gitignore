@@ -1,0 +1,39 @@
+# Secrets — ne jamais versionner
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Environnements virtuels et caches Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Modèles lourds téléchargés localement
+models/
+**/.cache/
+*.safetensors
+*.pth
+*.pt
+*.bin
+*.onnx
+*.ckpt
+
+# Sorties audio / résultats de tests
+outputs/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+
+# Divers
+.DS_Store
+Thumbs.db
+*.log

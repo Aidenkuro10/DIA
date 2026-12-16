@@ -1,0 +1,40 @@
+{
+  "entries": [
+    {
+      "id": "dia_offline",
+      "keywords": [
+        "local", "hors ligne", "hors-ligne", "internet", "offline", "sans internet",
+        "biir masin", "sans reseau", "sans réseau", "connecte", "connecté"
+      ],
+      "answers": {
+        "wol": "Dia liggéey ci biir masin bi. Du jëfandikoo internet ngir dégg walla wax.",
+        "fr": "Dia fonctionne entièrement en local, dans la machine, sans connexion internet.",
+        "en": "Dia runs fully locally on this machine, without an internet connection."
+      }
+    },
+    {
+      "id": "dia_languages",
+      "keywords": [
+        "langue", "langues", "language", "languages", "wolof", "pulaar", "diola", "fulfulde",
+        "laakk", "làkk", "yeneen laak", "comprends quelles langues"
+      ],
+      "answers": {
+        "wol": "Dia mën na dégg wolof, pulaar, diola, français ak anglais.",
+        "fr": "Dia peut comprendre le wolof, le pulaar, le diola, le français et l'anglais. La réponse vocale est prioritairement en wolof dans cette première version.",
+        "en": "Dia can understand Wolof, Pulaar, Diola, French and English. Spoken responses are primarily in Wolof in this first version."
+      }
+    },
+    {
+      "id": "dia_models",
+      "keywords": [
+        "modele", "modèle", "modeles", "modèles", "model", "models", "xtts", "mms",
+        "reconnaissance vocale", "synthese vocale", "synthèse vocale", "voix"
+      ],
+      "answers": {
+        "wol": "Dia jëfandikoo MMS ngir dégg baat bi, ak xTTS ngir wax ci wolof, te ñu leen denc ci masin bi.",
+        "fr": "Dia utilise le modèle MMS-1B pour la reconnaissance vocale, xTTS-v2 Wolof pour la synthèse de voix, ainsi que les modèles MMS-TTS pulaar et diola. Tous sont déjà installés localement.",
+        "en": "Dia uses MMS-1B for speech recognition, xTTS-v2 Wolof for voice synthesis, plus MMS-TTS Pulaar and Diola models. All are already installed locally."
+      }
+    }
+  ]
+}

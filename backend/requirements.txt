@@ -1,0 +1,31 @@
+# API & Temps réel
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+websockets>=13.0
+httpx>=0.27.0
+pydantic>=2.9.0
+python-dotenv>=1.0.1
+python-multipart>=0.0.12
+
+# Deep Learning & Audio
+torch>=2.4.0
+torchaudio>=2.4.0
+transformers>=4.46.0
+accelerate>=1.0.0
+faster-whisper>=1.0.3
+# TTS>=0.22.0 nécessite MSVC Build Tools sous Windows (extension Cython).
+# coqui-tts est le fork maintenu : fournit le module `TTS` avec wheels Windows.
+coqui-tts[codec]>=0.22.0
+soundfile>=0.12.1
+librosa>=0.10.2
+pipecat-ai>=0.0.45
+twilio>=9.3.0
+
+# RAG & Documents
+qdrant-client>=1.12.0
+sentence-transformers>=3.2.0
+langchain>=0.3.0
+langchain-community>=0.3.0
+pypdf>=5.0.0
+python-docx>=1.1.2
+huggingface_hub>=0.26.0
