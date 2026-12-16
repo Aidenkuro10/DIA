@@ -110,22 +110,42 @@ class VoiceLoop:
         self.log(f"\n[2/4] Texte compris ({input_language}) : {transcript!r}")
 
         # ------------------------------------------------------------------
-        # 2) Génération de la réponse (cerveau local)
+        # 2) Génération de la réponse (règles locales ou DeepSeek)
         # ------------------------------------------------------------------
-        brain_result: BrainResult = self.brain.respond(transcript, input_language=input_language)
+        self.log(f"      Transcription brute transmise au cerveau : {transcript!r}")
+        if asr_confidence is not None:
+            self.log(f"      Confiance ASR : {asr_confidence} (non bloquante pour DeepSeek)")
+        brain_result: BrainResult = self.brain.respond(
+            transcript,
+            input_language=input_language,
+            asr_confidence=asr_confidence,
+        )
         self.log(
             f"      Langue de réponse détectée : {brain_result.language} | "
             f"intention : {brain_result.intent} | "
             f"source : {brain_result.source} | "
             f"transfert humain requis : {'OUI' if brain_result.needs_human else 'non'}"
         )
+        self.log(
+            f"      DeepSeek appelé : {'OUI' if brain_result.llm_called else 'non'}"
+            + (f" | erreur : {brain_result.online_error}" if brain_result.online_error else "")
+        )
+        if brain_result.llm_called and brain_result.llm_interpretation:
+            self.log(f"      Interprétation DeepSeek : {brain_result.llm_interpretation!r}")
+        if brain_result.llm_called and brain_result.llm_french_answer:
+            self.log(f"      Réponse factuelle (FR) DeepSeek : {brain_result.llm_french_answer!r}")
+        if brain_result.llm_called and brain_result.llm_translation:
+            self.log(f"      Réponse wolof (traduite/formulée) DeepSeek : {brain_result.llm_translation!r}")
+        if brain_result.llm_called and brain_result.llm_raw_response:
+            raw_preview = brain_result.llm_raw_response.replace("\n", " ")
+            self.log(f"      Réponse brute DeepSeek : {raw_preview[:600]!r}")
         if brain_result.matched_entry:
             self.log(f"      Entrée de connaissance utilisée : {brain_result.matched_entry}")
         if brain_result.online_error:
-            self.log(f"      LLM en ligne indisponible : {brain_result.online_error} → repli règles locales")
+            self.log(f"      DeepSeek indisponible : {brain_result.online_error} → repli règles locales")
         if brain_result.source == "regles_locales" and brain_result.intent == "inconnu":
             self.log(
-                "      Réponse de repli honnête : je n'ai pas compris, "
+                "      Réponse de repli honnête : DeepSeek non exploitable, "
                 "je demande de reformuler (pas de transfert automatique)"
             )
         if brain_result.intent == "transfert_humain":
@@ -154,9 +174,17 @@ class VoiceLoop:
         transcript_file.write_text(
             f"Entrée audio : {input_audio}\n"
             f"Langue ASR : {input_language}\n"
-            f"Transcription : {transcript}\n"
-            f"Réponse : {brain_result.text}\n"
+            f"Confiance ASR : {asr_confidence}\n"
+            f"Transcription brute : {transcript}\n"
+            f"DeepSeek appelé : {'OUI' if brain_result.llm_called else 'non'}\n"
+            f"Erreur DeepSeek : {brain_result.online_error}\n"
+            f"Interprétation DeepSeek : {brain_result.llm_interpretation}\n"
+            f"Réponse factuelle (FR) : {brain_result.llm_french_answer}\n"
+            f"Traduction wolof : {brain_result.llm_translation}\n"
+            f"Réponse brute DeepSeek : {brain_result.llm_raw_response}\n"
+            f"Réponse finale : {brain_result.text}\n"
             f"Intention : {brain_result.intent}\n"
+            f"Source : {brain_result.source}\n"
             f"Transfert humain : {'OUI' if brain_result.needs_human else 'non'}\n",
             encoding="utf-8",
         )

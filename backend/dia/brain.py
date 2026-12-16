@@ -39,6 +39,11 @@ class BrainResult:
     matched_entry: str | None = None
     input_language: str = "wol"
     online_error: str | None = None
+    llm_called: bool = False
+    llm_raw_response: str | None = None
+    llm_interpretation: str | None = None
+    llm_french_answer: str | None = None
+    llm_translation: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,6 +97,21 @@ def _fuzzy_phrase_present(text: str, phrase: str, threshold: float = 0.78) -> bo
 
 def _match_keywords(text: str, keywords: list[str], threshold: float = 0.78) -> bool:
     return any(_fuzzy_phrase_present(text, k, threshold=threshold) for k in keywords)
+
+
+def _exact_keywords(text: str, keywords: list[str]) -> bool:
+    """Correspondance exacte au niveau des mots (évite les faux positifs type « hi »)."""
+    padded = f" {text} "
+    for k in keywords:
+        p = _norm(k)
+        if p and f" {p} " in padded:
+            return True
+    return False
+
+
+def _exact_word(text: str, words: tuple[str, ...]) -> bool:
+    tokens = set(text.split())
+    return any(w in tokens for w in words)
 
 
 def _contains_word(text: str, words: tuple[str, ...]) -> bool:
@@ -164,6 +184,11 @@ class ConversationBrain:
         self.use_llm = use_llm
         self._llm_available = SETTINGS.llm_configured
         self._last_online_error: str | None = None
+        self._last_llm_raw: str | None = None
+        self._last_llm_interpretation: str | None = None
+        self._last_llm_french_answer: str | None = None
+        self._last_llm_translation: str | None = None
+        self._llm_called: bool = False
         # Mémoire courte de conversation (évite de répéter le même échec en boucle)
         self._last_intent: str | None = None
         self._unknown_count: int = 0
@@ -198,54 +223,54 @@ class ConversationBrain:
         # ful / dyo / autres : pas encore de modèles de phrases -> français pour l'instant
         return TEMPLATE_LANG.get(input_language, "wol")
 
-    # --- LLM en ligne optionnel (compatible OpenAI) -------------------------
-    def _query_llm(self, text: str, lang: str) -> str | None:
-        """Interroge un LLM en ligne si configuré. Retourne None en cas d'échec."""
-        self._last_online_error = None
-        if not self.use_llm or not self._llm_available:
+    # --- LLM en ligne : raisonnement + formulation wolof --------------------
+    def _deepseek_chat(
+        self,
+        messages: list[dict[str, str]],
+        max_tokens: int = 400,
+        temperature: float = 0.2,
+    ) -> str | None:
+        """Appel brut chat/completions compatible OpenAI (DeepSeek)."""
+        if not self.use_llm:
+            self._last_online_error = "LLM désactivé (use_llm=False)"
             return None
-
-        lang_instruction = {
-            "wol": "Réponds uniquement en wolof, en 1 à 2 phrases simples et naturelles.",
-            "fra": "Réponds uniquement en français, en 1 à 2 phrases claires.",
-            "eng": "Answer only in English, in 1 to 2 clear sentences.",
-        }.get(lang, "Réponds dans la langue demandée.")
-
+        if not self._llm_available:
+            if not self._last_online_error:
+                self._last_online_error = (
+                    "LLM non configuré (LLM_BASE_URL / LLM_API_KEY absents)"
+                )
+            return None
         try:
             r = httpx.post(
                 SETTINGS.llm_base_url.rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {SETTINGS.llm_api_key}"},
+                headers={
+                    "Authorization": f"Bearer {SETTINGS.llm_api_key}",
+                    "Content-Type": "application/json",
+                },
                 json={
-                    "model": SETTINGS.llm_model or "llama3.1",
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": (
-                                "Tu es Dia, assistante vocale pour le Sénégal. "
-                                + lang_instruction
-                                + " Sois utile et honnête, sans inventer. Si la question est ambiguë, "
-                                "donne ton interprétation la plus probable puis réponds brièvement. "
-                                "Si tu ne sais vraiment pas ou si la demande est sensible "
-                                "(santé, droit, argent, urgence), dis-le et propose un transfert vers un humain."
-                            ),
-                        },
-                        {"role": "user", "content": text},
-                    ],
-                    "max_tokens": 140,
-                    "temperature": 0.3,
+                    "model": SETTINGS.llm_model or "deepseek-chat",
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": temperature,
                 },
                 timeout=SETTINGS.llm_timeout_s,
             )
             if r.status_code == 200:
-                content = r.json()["choices"][0]["message"]["content"].strip()
+                payload = r.json()
+                content = (
+                    payload.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
+                )
                 if content:
                     return content
                 self._last_online_error = "réponse vide du service en ligne"
             else:
-                body = r.text[:200].replace("\n", " ")
+                body = r.text[:300].replace("\n", " ")
                 self._last_online_error = f"HTTP {r.status_code}: {body}"
         except Exception as exc:  # noqa: BLE001
-            self._last_online_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+            self._last_online_error = f"{type(exc).__name__}: {str(exc)[:200]}"
 
         # Un échec d'authentification/permission est généralement persistant :
         # on évite de réessayer en boucle et on reste en repli local.
@@ -253,6 +278,124 @@ class ConversationBrain:
             "HTTP 401" in self._last_online_error or "HTTP 403" in self._last_online_error
         ):
             self._llm_available = False
+        return None
+
+    @staticmethod
+    def _extract_json_object(content: str) -> dict[str, Any] | None:
+        """Extrait un objet JSON même si le modèle l'entoure de ```json ... ```."""
+        if not content:
+            return None
+        text = content.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*", "", text)
+            text = re.sub(r"\s*```$", "", text)
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        candidate = text[start : end + 1]
+        try:
+            data = json.loads(candidate)
+        except Exception:  # noqa: BLE001
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _query_llm(
+        self,
+        text: str,
+        lang: str,
+        input_language: str = "wol",
+        asr_confidence: float | None = None,
+    ) -> str | None:
+        """Analyse la transcription (même bruitée), raisonne et formule en wolof.
+
+        Retourne la réponse finale (wolof par défaut) ou None en cas d'échec.
+        Renseigne `_last_llm_raw`, `_last_llm_interpretation`,
+        `_last_llm_french_answer`, `_last_llm_translation` et `_last_online_error`.
+        """
+        self._last_online_error = None
+        self._last_llm_raw = None
+        self._last_llm_interpretation = None
+        self._last_llm_french_answer = None
+        self._last_llm_translation = None
+        self._llm_called = True
+
+        conf_note = ""
+        if asr_confidence is not None:
+            conf_note = (
+                f"\nScore de confiance ASR : {float(asr_confidence):.2f} "
+                "(peut être bas : la transcription est probablement approximative)."
+            )
+
+        target_label = {
+            "wol": "wolof",
+            "fra": "français",
+            "eng": "anglais",
+        }.get(lang, "wolof")
+
+        system_prompt = (
+            "Tu es Dia, assistante vocale intelligente pour le Sénégal. "
+            "Tu reçois une transcription brute d'ASR en wolof (souvent déformée orthographiquement, "
+            "sans ponctuation, avec des mots collés ou mal reconnus). "
+            "Ta mission :\n"
+            "1) COMPRENDRE l'intention réelle de l'utilisateur malgré les erreurs ASR "
+            "(ex. « wao ja nakamu loydav yaw yaykan » = « Waw Dia, naka mu def ? Yaw yaay kan ? »).\n"
+            "2) RAISONNER et trouver la bonne réponse factuelle ou conversationnelle "
+            "(ex. capitale du Sénégal = Dakar ; si on demande comment va Dia, réponds naturellement).\n"
+            f"3) FORMULER la réponse finale en {target_label}, courte, claire, naturelle, "
+            "1 à 2 phrases maximum, adaptée à une lecture par synthèse vocale (pas de listes, "
+            "pas d'emoji, pas de markdown). En wolof, utilise une orthographe propre "
+            "(ë, à, ñ, ŋ) et des formes naturelles comme « jërëjëf », « Maa ngi fi rekk », « nanga def ».\n"
+            "Ne prétends pas être humaine. Ne donne jamais de conseil médical, juridique ou financier "
+            "détaillé : dis simplement de consulter une personne compétente.\n"
+            "Réponds STRICTEMENT en JSON valide avec ces clés :\n"
+            '{"interpretation": "ce que l\'utilisateur veut dire, en français", '
+            '"reponse_fr": "la réponse factuelle claire en français", '
+            '"reponse_wolof": "la réponse finale naturelle en wolof (1-2 phrases)"}'
+        )
+        user_content = (
+            f"Langue ASR détectée : {input_language}.{conf_note}\n"
+            f"Transcription brute de l'utilisateur :\n\"\"\"{text}\"\"\""
+        )
+
+        raw = self._deepseek_chat(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            max_tokens=450,
+            temperature=0.25,
+        )
+        if not raw:
+            return None
+
+        self._last_llm_raw = raw
+        data = self._extract_json_object(raw)
+        if data:
+            interp = str(data.get("interpretation") or "").strip()
+            answer_fr = str(data.get("reponse_fr") or "").strip()
+            answer_wol = str(data.get("reponse_wolof") or "").strip()
+            self._last_llm_interpretation = interp or None
+            self._last_llm_french_answer = answer_fr or None
+            self._last_llm_translation = answer_wol or None
+            # Réponse destinée à la voix : wolof en priorité, sinon réponse française.
+            if lang == "wol":
+                final = answer_wol or answer_fr
+            elif lang == "eng":
+                final = answer_wol if not answer_fr else answer_fr
+            else:
+                final = answer_fr or answer_wol
+            if final:
+                return final
+            self._last_online_error = "réponse JSON sans contenu exploitable"
+            return None
+
+        # Repli : le modèle a répondu hors JSON -> on utilise le texte brut.
+        cleaned = re.sub(r"^```\w*\s*|\s*```$", "", raw).strip()
+        if cleaned:
+            self._last_llm_translation = cleaned
+            return cleaned
+        self._last_online_error = "réponse du LLM illisible"
         return None
 
     # --- Réponses par gabarits ---------------------------------------------
@@ -319,10 +462,16 @@ class ConversationBrain:
         return {k: v[out_lang] for k, v in tpl.items()}
 
     # --- Point d'entrée -----------------------------------------------------
-    def respond(self, text: str, input_language: str = "wol") -> BrainResult:
+    def respond(
+        self,
+        text: str,
+        input_language: str = "wol",
+        asr_confidence: float | None = None,
+    ) -> BrainResult:
         cleaned = (text or "").strip()
         out_lang = self.detect_output_language(cleaned, input_language)
         tpl = self._templates(out_lang)
+        self._llm_called = False
 
         if not cleaned:
             return BrainResult(
@@ -339,57 +488,110 @@ class ConversationBrain:
                 needs_human=True, source="regles_locales", input_language=input_language,
             )
 
-        # 2) Détection des intentions courantes (exact + tolérance aux déformations ASR)
-        has_greeting = _contains_word(norm, ("wao", "waaw", "waw")) or _match_keywords(
-            norm, GREETING_KEYWORDS, threshold=0.8
-        )
-        has_help = _match_keywords(norm, HELP_KEYWORDS, threshold=0.8)
-        has_identity = (
-            _contains_word(norm, ("dia", "diya", "diiya", "jja"))
-            or _contains_any(norm, IDENTITY_KEYWORDS)
-            or (not has_help and _match_keywords(norm, IDENTITY_KEYWORDS, threshold=0.8))
-        )
-        # L'état ("nanga def", "nakamu") l'emporte par correspondance exacte ;
-        # si l'utilisateur demande l'identité, on n'accepte le flou que sans ambiguïté.
-        has_etat = _contains_any(norm, ETAT_KEYWORDS) or (
-            not has_identity and not has_help and _match_keywords(norm, ETAT_KEYWORDS, threshold=0.8)
+        # 2) Détection des intentions courantes
+        #    - correspondance EXACTE -> réponse locale rapide ;
+        #    - correspondance FLOUE (ASR déformé) -> on tente DeepSeek d'abord,
+        #      avec repli sur le gabarit local si DeepSeek échoue.
+        exact_goodbye = _exact_keywords(norm, GOODBYE_KEYWORDS)
+        exact_thanks = _exact_keywords(norm, THANKS_KEYWORDS)
+        exact_help = _exact_keywords(norm, HELP_KEYWORDS)
+        # « Dia » seul ou en apostrophe courte (« Dia, nanga def ? ») évoque
+        # l'identité ; dans une phrase longue, on laisse DeepSeek comprendre.
+        addresses_dia = _exact_word(norm, ("dia", "diya", "diiya", "jja")) and len(
+            norm.split()
+        ) <= 3
+        exact_identity = addresses_dia or _exact_keywords(norm, IDENTITY_KEYWORDS)
+        exact_etat = _exact_keywords(norm, ETAT_KEYWORDS)
+        exact_greeting = _exact_keywords(norm, GREETING_KEYWORDS)
+
+        fuzzy_help = _match_keywords(norm, HELP_KEYWORDS, threshold=0.8)
+        fuzzy_identity = _match_keywords(norm, IDENTITY_KEYWORDS, threshold=0.8)
+        fuzzy_etat = _match_keywords(norm, ETAT_KEYWORDS, threshold=0.8)
+        fuzzy_goodbye = _match_keywords(norm, GOODBYE_KEYWORDS, threshold=0.82)
+        fuzzy_thanks = _match_keywords(norm, THANKS_KEYWORDS, threshold=0.82)
+        fuzzy_greeting = (
+            _exact_word(norm, ("wao", "waaw", "waw"))
+            or _match_keywords(norm, GREETING_KEYWORDS, threshold=0.8)
         )
 
-        def _done(intent: str, text_key: str, lang: str = out_lang) -> BrainResult:
+        has_help = exact_help or fuzzy_help
+        has_identity = exact_identity or (
+            not has_help and fuzzy_identity
+        )
+        has_etat = exact_etat or (
+            not has_identity and not has_help and fuzzy_etat
+        )
+        has_greeting = exact_greeting or fuzzy_greeting
+
+        # Détermination de l'intention locale (exacte ou floue) par priorité
+        local_intent: str | None = None
+        local_key: str | None = None
+        local_exact = False
+        if exact_goodbye or (fuzzy_goodbye and not has_etat and not has_identity):
+            local_intent, local_key, local_exact = "au_revoir", "goodbye", exact_goodbye
+        elif has_identity and has_etat:
+            local_intent = "identite_etat"
+            local_key = "identity_etat"
+            local_exact = exact_identity or exact_etat
+        elif has_identity:
+            local_intent, local_key, local_exact = "identite", "identity", exact_identity
+        elif has_etat and has_greeting:
+            local_intent = "salutation_etat"
+            local_key = "greeting_etat"
+            local_exact = exact_etat or exact_greeting
+        elif has_etat:
+            local_intent, local_key, local_exact = "etat", "etat", exact_etat
+        elif has_greeting:
+            local_intent = "salutation"
+            local_key = "greeting"
+            local_exact = exact_greeting
+        elif has_help:
+            local_intent, local_key, local_exact = "aide", "help", exact_help
+        elif exact_thanks or fuzzy_thanks:
+            local_intent, local_key, local_exact = "remerciement", "thanks", exact_thanks
+
+        def _local_result(intent: str, text_key: str) -> BrainResult:
             self._last_intent = intent
             self._unknown_count = 0
             return BrainResult(
-                text=tpl[text_key], language=lang, intent=intent,
+                text=tpl[text_key], language=out_lang, intent=intent,
                 needs_human=False, source="regles_locales", input_language=input_language,
             )
 
-        # 2a) Au revoir
-        if _match_keywords(norm, GOODBYE_KEYWORDS, threshold=0.82):
-            return _done("au_revoir", "goodbye")
+        def _llm_result() -> BrainResult | None:
+            llm_answer = self._query_llm(
+                cleaned,
+                out_lang,
+                input_language=input_language,
+                asr_confidence=asr_confidence,
+            )
+            if not llm_answer:
+                return None
+            self._last_intent = "question_ouverte"
+            self._unknown_count = 0
+            return BrainResult(
+                text=llm_answer, language=out_lang, intent="question_ouverte",
+                needs_human=False, source="llm_en_ligne", input_language=input_language,
+                llm_called=True,
+                llm_raw_response=self._last_llm_raw,
+                llm_interpretation=self._last_llm_interpretation,
+                llm_french_answer=self._last_llm_french_answer,
+                llm_translation=self._last_llm_translation,
+            )
 
-        # 2b) Identité + état combinés (ex. « Dia nanga def ? »)
-        if has_identity and has_etat:
-            return _done("identite_etat", "identity_etat")
-        if has_identity:
-            return _done("identite", "identity")
-        if has_etat and has_greeting:
-            return _done("salutation_etat", "greeting_etat")
-        if has_etat:
-            return _done("etat", "etat")
+        # 2a) Règle locale exacte -> réponse immédiate
+        if local_intent and local_key and local_exact:
+            return _local_result(local_intent, local_key)
 
-        # 3) Salutations
-        if has_greeting:
-            return _done("salutation", "greeting")
+        # 2b) Correspondance floue -> DeepSeek d'abord (compréhension de la phrase
+        #     complète), puis repli local si l'appel échoue.
+        if local_intent and local_key:
+            llm_res = _llm_result()
+            if llm_res:
+                return llm_res
+            return _local_result(local_intent, local_key)
 
-        # 4) Aide / capacités
-        if has_help:
-            return _done("aide", "help")
-
-        # 5) Remerciements
-        if _match_keywords(norm, THANKS_KEYWORDS, threshold=0.82):
-            return _done("remerciement", "thanks")
-
-        # 6) Base de connaissances locale (mots-clés exacts ou proches)
+        # 3) Base de connaissances locale (mots-clés exacts ou proches)
         best_entry = None
         best_score = 0
         for entry in self.entries:
@@ -406,21 +608,22 @@ class ConversationBrain:
             ans_lang = out_lang if out_lang in answers else ("fra" if "fra" in answers else next(iter(answers), "fra"))
             answer = answers.get(ans_lang) or answers.get("fra") or ""
             if answer:
+                self._last_intent = "connaissance"
+                self._unknown_count = 0
                 return BrainResult(
                     text=answer, language=ans_lang, intent="connaissance",
                     needs_human=False, source="base_connaissances",
                     matched_entry=best_entry.get("id"), input_language=input_language,
                 )
 
-        # 7) LLM en ligne si disponible/configuré
-        llm_answer = self._query_llm(cleaned, out_lang)
-        if llm_answer:
-            return BrainResult(
-                text=llm_answer, language=out_lang, intent="question_ouverte",
-                needs_human=False, source="llm_en_ligne", input_language=input_language,
-            )
+        # 4) Questions ouvertes / hors-règles : DeepSeek est TOUJOURS tenté avant
+        #    toute phrase d'échec, même avec une transcription ASR bruitée ou une
+        #    confiance moyenne.
+        llm_res = _llm_result()
+        if llm_res:
+            return llm_res
 
-        # 8) Inconnu -> honnêteté sans boucle stérile ni transfert injustifié
+        # 5) Inconnu / échec DeepSeek -> honnêteté, sans boucle stérile ni transfert injustifié
         self._unknown_count = self._unknown_count + 1 if self._last_intent == "inconnu" else 1
         self._last_intent = "inconnu"
         key = "unknown_repeat" if self._unknown_count >= 2 else "unknown"
@@ -428,4 +631,9 @@ class ConversationBrain:
             text=tpl[key], language=out_lang, intent="inconnu",
             needs_human=False, source="regles_locales", input_language=input_language,
             online_error=self._last_online_error,
+            llm_called=self._llm_called,
+            llm_raw_response=self._last_llm_raw,
+            llm_interpretation=self._last_llm_interpretation,
+            llm_french_answer=self._last_llm_french_answer,
+            llm_translation=self._last_llm_translation,
         )

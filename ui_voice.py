@@ -375,6 +375,9 @@ function fmtAudioMeta(d) {
   if (st.duration_s !== undefined) bits.push(st.duration_s + ' s');
   if (st.samplerate) bits.push(st.samplerate + ' Hz');
   if (d.response_language) bits.push('langue=' + d.response_language);
+  if (d.llm_called) bits.push('IA=DeepSeek' + (d.llm_error ? ' (erreur)' : ''));
+  else if (d.response_text) bits.push('IA=règles locales');
+  if (d.asr_confidence !== null && d.asr_confidence !== undefined) bits.push('confiance ASR=' + d.asr_confidence);
   if (d.asr_engine) bits.push('ASR=' + d.asr_engine);
   if (d.tts_engine) bits.push('TTS=' + d.tts_engine);
   if (d.timings && d.timings.total_s !== undefined) bits.push('total=' + d.timings.total_s + ' s');
