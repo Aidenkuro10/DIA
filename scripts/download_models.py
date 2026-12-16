@@ -80,6 +80,22 @@ MMS_TTS_ALLOW_PATTERNS = [
     "vocab.json",
 ]
 
+CTC_ASR_ALLOW_PATTERNS = [
+    "*.json",
+    "*.txt",
+    "*.md",
+    ".gitattributes",
+    "*.safetensors",
+    "pytorch_model.bin",
+    "preprocessor_config.json",
+    "tokenizer.json",
+    "vocab.json",
+    "special_tokens_map.json",
+    "added_tokens.json",
+    "tokenizer_config.json",
+    "alphabet.txt",
+]
+
 
 def repo_local_dir(repo_id: str) -> Path:
     """Convertit 'org/name' en chemin local models/org__name."""
@@ -162,6 +178,44 @@ def ensure_mms_asr_model(languages: Iterable[str] = MMS_LANGS) -> bool:
             _log(f"     ATTENTION fichiers MMS manquants après téléchargement : {', '.join(missing)}")
             return False
     return ok
+
+
+def _ctc_ready(target: Path) -> bool:
+    if not (target / "config.json").exists():
+        return False
+    if (target / "model.safetensors").exists() and (target / "model.safetensors").stat().st_size > 0:
+        return True
+    if (target / "pytorch_model.bin").exists() and (target / "pytorch_model.bin").stat().st_size > 0:
+        return True
+    if (target / "model.safetensors.index.json").exists():
+        return True
+    return any(target.glob("model-*.safetensors"))
+
+
+def ensure_standalone_ctc_asr(repo_id: str) -> bool:
+    """Télécharge un CTC autonome (wol 300M, pulaar OmniASR)."""
+    target = repo_local_dir(repo_id)
+    if _ctc_ready(target):
+        _log(f"[{repo_id}] déjà présent : {target}")
+        return True
+    ok = download_hf_model(
+        repo_id,
+        allow_patterns=CTC_ASR_ALLOW_PATTERNS,
+        ignore_patterns=["pytorch_model.bin"],
+    )
+    if ok and _ctc_ready(target):
+        return True
+    return download_hf_model(repo_id, allow_patterns=CTC_ASR_ALLOW_PATTERNS)
+
+
+def ensure_wolof_300m_asr() -> bool:
+    """ASR wolof spécialisé : sokho2/mms-300m-wolof."""
+    return ensure_standalone_ctc_asr("sokho2/mms-300m-wolof")
+
+
+def ensure_pulaar_asr() -> bool:
+    """ASR pulaar : guizme/pulaar-asr-omniasr-ctc-1b."""
+    return ensure_standalone_ctc_asr("guizme/pulaar-asr-omniasr-ctc-1b")
 
 
 def _read_xtts_drive_id() -> str:
@@ -369,6 +423,8 @@ def ensure_models(download_xtts: bool = True, download_extras: bool = True) -> d
     _log(f"HF auth            : {'oui' if _has_hf_token() else 'non (dépôts publics uniquement)'}")
     _log("")
 
+    statuses["wolof_mms300"] = ensure_wolof_300m_asr()
+    statuses["pulaar_omni"] = ensure_pulaar_asr()
     statuses["mms_asr"] = ensure_mms_asr_model()
     if download_xtts:
         statuses["xtts_wolof"] = ensure_xtts_model()
@@ -394,7 +450,11 @@ def main(argv: list[str] | None = None) -> int:
         download_xtts=not args.no_xtts,
         download_extras=not args.no_extras,
     )
-    essential_ok = statuses.get("mms_asr", False) or statuses.get("xtts_wolof", False)
+    essential_ok = (
+        statuses.get("mms_asr", False)
+        or statuses.get("wolof_mms300", False)
+        or statuses.get("xtts_wolof", False)
+    )
     if not essential_ok:
         _log("\nAucun modèle essentiel disponible (réseau ou dépôts indisponibles).")
         return 1

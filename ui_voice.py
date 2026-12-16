@@ -218,11 +218,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div style="margin-bottom:10px"><span id="ping-dot" class="dot"></span><span id="ping-text" class="sub">Vérification du serveur…</span></div>
     <label>Langue d'entrée</label>
     <select id="voice-lang">
-      <option value="wol" selected>Wolof (wol)</option>
-      <option value="fra">Français (fra)</option>
-      <option value="ful">Pulaar (ful)</option>
-      <option value="dyo">Diola (dyo)</option>
-      <option value="eng">English (eng)</option>
+      <option value="wol" selected>Wolof (wol → sokho2/mms-300m-wolof)</option>
+      <option value="fra">Français (fra → mms-1b-all)</option>
+      <option value="ful">Pulaar (ful → OmniASR, repli mms-1b-all)</option>
+      <option value="ff">Pulaar (ff → même route que ful)</option>
+      <option value="dyo">Diola (dyo → mms-1b-all)</option>
+      <option value="eng">English (eng → mms-1b-all)</option>
     </select>
 
     <div class="row">
@@ -236,7 +237,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div id="voice-status" class="status"></div>
     <div id="voice-result" class="result hidden">
-      <p class="label">Transcription ASR brute</p>
+      <p class="label">Modèle ASR utilisé</p>
+      <div class="value" id="voice-asr-engine"></div>
+      <p class="label">Transcription brute (CTC)</p>
+      <div class="value" id="voice-asr-raw"></div>
+      <p class="label">Transcription normalisée</p>
       <div class="value" id="voice-transcript"></div>
       <p class="label">Interprétation retenue</p>
       <div class="value" id="voice-interpretation"></div>
@@ -384,6 +389,7 @@ function fmtAudioMeta(d) {
   if (d.asr_noisy) bits.push('ASR bruitée');
   if (d.llm_uncertain) bits.push('interprétation incertaine');
   if (d.asr_engine) bits.push('ASR=' + d.asr_engine);
+  if (d.asr_fallback_reason) bits.push('repli ASR');
   if (d.tts_engine) bits.push('TTS=' + d.tts_engine);
   if (d.timings && d.timings.total_s !== undefined) bits.push('total=' + d.timings.total_s + ' s');
   return bits.map(b => '<span class="pill">' + b + '</span>').join('');
@@ -410,6 +416,8 @@ async function sendVoiceBlob(blob) {
     if (!r.ok) throw new Error(j.detail || ('HTTP ' + r.status));
     if (j.status !== 'success') throw new Error(j.error || 'Erreur du handler');
     $('voice-result').classList.remove('hidden');
+    $('voice-asr-engine').textContent = j.asr_engine || j.engine || '—';
+    $('voice-asr-raw').textContent = j.asr_raw_text || j.transcript || '—';
     $('voice-transcript').textContent = j.transcript || '—';
     $('voice-interpretation').textContent = j.llm_interpretation || '—';
     $('voice-response').textContent = j.response_text || '—';

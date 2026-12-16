@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import re
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -576,6 +577,40 @@ class XttsWolofTts:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+# Une seule instance xTTS partagée (handler TTS + VoiceLoop). Ne pas décharger
+# entre les tours : l'ASR est retiré de la VRAM avant la synthèse.
+_SHARED_XTTS: XttsWolofTts | None = None
+_SHARED_XTTS_LOCK = threading.Lock()
+_SHARED_XTTS_LOAD_S: float = 0.0
+XTTS_INFER_LOCK = threading.Lock()
+
+
+def shared_xtts_is_loaded() -> bool:
+    return _SHARED_XTTS is not None and _SHARED_XTTS.model is not None
+
+
+def shared_xtts_load_seconds() -> float:
+    return float(_SHARED_XTTS_LOAD_S)
+
+
+def get_shared_xtts() -> XttsWolofTts:
+    """Charge xTTS une seule fois par processus et le réutilise."""
+    global _SHARED_XTTS, _SHARED_XTTS_LOAD_S
+    with _SHARED_XTTS_LOCK:
+        if _SHARED_XTTS is not None and _SHARED_XTTS.model is not None:
+            return _SHARED_XTTS
+        tts = XttsWolofTts()
+        load_s = tts.load()
+        _SHARED_XTTS = tts
+        _SHARED_XTTS_LOAD_S = load_s
+        print(
+            f"[tts] xTTS partagé chargé en {load_s:.1f}s "
+            f"sur {getattr(tts, 'device', 'cpu')} (instance unique handler + VoiceLoop)",
+            flush=True,
+        )
+        return tts
 
 
 class MmsTts:

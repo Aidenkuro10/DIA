@@ -1,7 +1,7 @@
 """Handler RunPod Serverless pour DIA.
 
-Le worker expose une synthèse vocale wolof (xTTS-v2) et, si besoin, le pipeline
-vocal complet (audio -> ASR MMS-1B-ALL -> cerveau -> TTS).
+Le worker expose une synthèse vocale wolof (xTTS-v2, instance unique) et, si
+besoin, le pipeline vocal complet (audio -> routeur ASR -> cerveau -> TTS).
 
 Format de requête RunPod (`job["input"]`) :
   - Synthèse vocale : {"text": "...", "language": "wol", "speed": 1.0}
@@ -21,7 +21,6 @@ import io
 import os
 import sys
 import tempfile
-import threading
 import time
 import traceback
 from pathlib import Path
@@ -36,16 +35,17 @@ for _p in (str(_BACKEND_DIR), str(_PROJECT_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from dia.asr import MmsAsr  # noqa: E402
+from dia.asr import AsrRouter, canonical_asr_language  # noqa: E402
 from dia.audio import load_wav, wav_stats  # noqa: E402
 from dia.config import SETTINGS  # noqa: E402
 from dia.pipeline import VoiceLoop  # noqa: E402
-from dia.tts import XTTS_LANG_MAP, XttsWolofTts  # noqa: E402
-
-# Cache global du modèle TTS pour les requêtes texte successives dans un même worker
-_TTS_LOCK = threading.Lock()
-_TTS_MODEL: XttsWolofTts | None = None
-_TTS_LOAD_SECONDS: float | None = None
+from dia.tts import (  # noqa: E402
+    XTTS_INFER_LOCK,
+    XTTS_LANG_MAP,
+    XttsWolofTts,
+    get_shared_xtts,
+    shared_xtts_load_seconds,
+)
 
 
 def _wav_to_base64(wav: np.ndarray, samplerate: int) -> tuple[str, dict[str, Any]]:
@@ -89,18 +89,38 @@ def _mms_missing_files(language: str) -> list[str]:
     return [str(p) for p in candidates if not p.exists()]
 
 
+def _ctc_dir_ready(model_dir: Path) -> bool:
+    root = Path(model_dir)
+    if not (root / "config.json").exists():
+        return False
+    if (root / "model.safetensors").exists() or (root / "pytorch_model.bin").exists():
+        return True
+    if (root / "model.safetensors.index.json").exists():
+        return True
+    return any(root.glob("model-*.safetensors"))
+
+
 def _bootstrap_models(kind: str, language: str = "wol") -> str | None:
     """Tente de télécharger les modèles manquants sans jamais planter le handler."""
     if not _auto_download_enabled():
         return None
     try:
-        from scripts.download_models import ensure_mms_asr_model, ensure_xtts_model
+        from scripts.download_models import (
+            ensure_mms_asr_model,
+            ensure_pulaar_asr,
+            ensure_wolof_300m_asr,
+            ensure_xtts_model,
+        )
 
         print(f"[handler] Modèles {kind} manquants -> tentative de téléchargement...", flush=True)
         if kind == "xtts":
             ok = ensure_xtts_model()
         elif kind == "mms":
             ok = ensure_mms_asr_model((language,))
+        elif kind == "wolof_300m":
+            ok = ensure_wolof_300m_asr()
+        elif kind == "pulaar":
+            ok = ensure_pulaar_asr()
         else:
             return f"type de modèle inconnu : {kind}"
         if not ok:
@@ -115,12 +135,27 @@ def _bootstrap_models(kind: str, language: str = "wol") -> str | None:
         return msg
 
 
-def _get_tts() -> XttsWolofTts:
-    """Charge (une seule fois par worker) le modèle xTTS Wolof."""
-    global _TTS_MODEL, _TTS_LOAD_SECONDS
-    if _TTS_MODEL is not None and _TTS_MODEL.model is not None:
-        return _TTS_MODEL
+def _bootstrap_asr(language: str) -> None:
+    """Télécharge le spécialiste de la langue + le repli MMS si besoin."""
+    lang = canonical_asr_language(language)
+    if lang == "wol":
+        if not _ctc_dir_ready(SETTINGS.model_asr_wolof_300m):
+            _bootstrap_models("wolof_300m", lang)
+        if _mms_missing_files("wol"):
+            _bootstrap_models("mms", "wol")
+        return
+    if lang == "ful":
+        if not _ctc_dir_ready(SETTINGS.model_asr_pulaar):
+            _bootstrap_models("pulaar", lang)
+        if _mms_missing_files("ful"):
+            _bootstrap_models("mms", "ful")
+        return
+    if _mms_missing_files(lang):
+        _bootstrap_models("mms", lang)
 
+
+def _get_tts() -> XttsWolofTts:
+    """Retourne l'instance xTTS unique partagée avec VoiceLoop."""
     missing = _xtts_missing_files()
     if missing:
         boot_err = _bootstrap_models("xtts")
@@ -135,17 +170,7 @@ def _get_tts() -> XttsWolofTts:
                 details += f" | téléchargement auto : {boot_err}"
             raise FileNotFoundError(details)
 
-    tts = XttsWolofTts()
-    t0 = time.time()
-    load_s = tts.load()
-    _TTS_MODEL = tts
-    _TTS_LOAD_SECONDS = load_s
-    print(
-        f"[handler] xTTS chargé en {load_s:.1f}s sur {getattr(tts, 'device', 'cpu')} "
-        f"(total {time.time() - t0:.1f}s)",
-        flush=True,
-    )
-    return tts
+    return get_shared_xtts()
 
 
 def _decode_audio_to_file(raw: Any, dest: Path) -> Path:
@@ -206,7 +231,7 @@ def _handle_tts(inp: dict[str, Any]) -> dict[str, Any]:
     )
     do_sample = _opt_bool("do_sample", SETTINGS.xtts_do_sample)
 
-    with _TTS_LOCK:
+    with XTTS_INFER_LOCK:
         tts = _get_tts()
         wav, sr, synth_s = tts.synthesize(
             text,
@@ -219,7 +244,7 @@ def _handle_tts(inp: dict[str, Any]) -> dict[str, Any]:
             do_sample=do_sample,
         )
         engine = tts.engine_name
-        load_s = _TTS_LOAD_SECONDS or 0.0
+        load_s = shared_xtts_load_seconds()
 
     audio_b64, stats = _wav_to_base64(wav, sr)
     return {
@@ -240,31 +265,31 @@ def _handle_tts(inp: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
-    language = str(inp.get("language") or "wol").lower().strip()
-    if _mms_missing_files(language):
-        _bootstrap_models("mms", language)
-    asr = MmsAsr()
+    language = canonical_asr_language(str(inp.get("language") or "wol"))
+    _bootstrap_asr(language)
+    asr = AsrRouter()
     t0 = time.time()
-    load_s = asr.load(language)
     samples, sr, source_duration = load_wav(audio_file, target_sr=16000)
-    text, infer_s = asr.transcribe(samples)
-    asr_confidence = asr.last_confidence
-    asr_clarity = asr.last_clarity
-    asr_noisy = asr.last_noisy
-    asr_raw_text = asr.last_raw_text
-    asr_alt = asr.last_alt_transcript
-    asr.unload()
+    text, load_s, infer_s = asr.transcribe_turn(samples, language)
+    print(
+        f"[handler] ASR modèle={asr.engine_name} | brute={asr.last_raw_text!r} "
+        f"| normalisée={text!r}"
+        + (f" | {asr.last_fallback_reason}" if asr.last_fallback_reason else ""),
+        flush=True,
+    )
     return {
         "status": "success",
         "mode": "asr",
         "engine": asr.engine_name,
+        "asr_engine": asr.engine_name,
         "language": language,
         "transcript": text,
-        "asr_raw_text": asr_raw_text,
-        "asr_alt_transcript": asr_alt,
-        "asr_confidence": asr_confidence,
-        "asr_clarity": asr_clarity,
-        "asr_noisy": asr_noisy,
+        "asr_raw_text": asr.last_raw_text,
+        "asr_alt_transcript": asr.last_alt_transcript,
+        "asr_confidence": asr.last_confidence,
+        "asr_clarity": asr.last_clarity,
+        "asr_noisy": asr.last_noisy,
+        "asr_fallback_reason": asr.last_fallback_reason,
         "input_duration_s": round(float(source_duration), 3),
         "sample_rate": int(sr),
         "timings": {
@@ -279,9 +304,8 @@ def _handle_voice(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
     language = str(inp.get("language") or "wol").lower().strip()
     logs: list[str] = []
 
-    # S'assure que les deux moteurs sont disponibles avant de lancer la boucle
-    if _mms_missing_files(language):
-        _bootstrap_models("mms", language)
+    language = canonical_asr_language(language)
+    _bootstrap_asr(language)
     if _xtts_missing_files():
         _bootstrap_models("xtts")
 
@@ -315,6 +339,7 @@ def _handle_voice(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
         "llm_translation": result.brain.get("llm_translation"),
         "brain": result.brain,
         "asr_engine": result.asr_engine,
+        "asr_fallback_reason": result.asr_fallback_reason,
         "tts_engine": result.tts_engine,
         "audio_format": "wav",
         "sample_rate": int(sr),
@@ -353,6 +378,8 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
                     "xtts_vocab": SETTINGS.xtts_vocab.exists(),
                     "xtts_reference_audio": SETTINGS.xtts_reference_audio.exists(),
                     "mms_asr_dir": SETTINGS.model_asr_mms.exists(),
+                    "wolof_mms300": _ctc_dir_ready(SETTINGS.model_asr_wolof_300m),
+                    "pulaar_omni": _ctc_dir_ready(SETTINGS.model_asr_pulaar),
                 },
             }
 

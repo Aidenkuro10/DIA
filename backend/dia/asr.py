@@ -1,4 +1,4 @@
-"""Reconnaissance vocale locale avec MMS-1B-ALL (adaptateurs wol/ful/dyo/fra/eng...)."""
+"""Reconnaissance vocale locale : routeur ASR (un modèle en VRAM à la fois)."""
 
 from __future__ import annotations
 
@@ -155,7 +155,8 @@ class OnlineAsr:
 class MmsAsr:
     """MMS-1B-ALL : modèle multilingue avec adaptateurs de langue déjà téléchargés."""
 
-    engine_name = "MMS-1B-ALL (facebook/mms-1b-all)"
+    engine_name = "facebook/mms-1b-all"
+    uses_adapters = True
 
     def __init__(self, model_dir: Path | None = None, beam_width: int = 6) -> None:
         self.model_dir = model_dir or SETTINGS.model_asr_mms
@@ -289,6 +290,9 @@ class MmsAsr:
         return list(best_prefix), conf
 
     def _set_language_adapter(self, language: str) -> None:
+        if not getattr(self, "uses_adapters", True):
+            self.language = language
+            return
         self.processor.tokenizer.set_target_lang(language)
         self.model.load_adapter(language)
         self.language = language
@@ -376,7 +380,12 @@ class MmsAsr:
         alt_lang = None
         alt_adapter = "fra" if original_lang == "wol" else ("wol" if original_lang == "fra" else None)
         adapter_file = self.model_dir / f"adapter.{alt_adapter}.safetensors" if alt_adapter else None
-        if alt_adapter and adapter_file is not None and adapter_file.exists():
+        if (
+            getattr(self, "allow_alt_language", True)
+            and alt_adapter
+            and adapter_file is not None
+            and adapter_file.exists()
+        ):
             try:
                 alt_raw, a_conf, a_clarity = self._decode_segments(
                     segments, alt_adapter, blank_id, device
@@ -422,3 +431,231 @@ class MmsAsr:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+
+def _ctc_weights_present(model_dir: Path) -> bool:
+    """True si config + poids (safetensors, shards ou .bin) sont sur disque."""
+    root = Path(model_dir)
+    if not (root / "config.json").exists():
+        return False
+    if (root / "model.safetensors").exists() and (root / "model.safetensors").stat().st_size > 0:
+        return True
+    if (root / "pytorch_model.bin").exists() and (root / "pytorch_model.bin").stat().st_size > 0:
+        return True
+    if (root / "model.safetensors.index.json").exists():
+        return True
+    return any(root.glob("model-*.safetensors"))
+
+
+ASR_LANG_ALIASES = {
+    "wo": "wol",
+    "wolof": "wol",
+    "ff": "ful",
+    "fuf": "ful",
+    "fuc": "ful",
+    "fula": "ful",
+    "pulaar": "ful",
+    "pular": "ful",
+    "poular": "ful",
+    "fr": "fra",
+    "french": "fra",
+    "francais": "fra",
+    "français": "fra",
+    "en": "eng",
+    "english": "eng",
+    "anglais": "eng",
+    "diola": "dyo",
+    "jola": "dyo",
+}
+
+
+def canonical_asr_language(language: str) -> str:
+    raw = (language or "wol").lower().strip()
+    return ASR_LANG_ALIASES.get(raw, raw)
+
+
+class StandaloneCtcAsr(MmsAsr):
+    """Wav2Vec2 / OmniASR CTC sans adaptateurs MMS (wol 300M, pulaar 1B)."""
+
+    uses_adapters = False
+
+    def __init__(
+        self,
+        model_dir: Path,
+        engine_name: str,
+        beam_width: int = 6,
+    ) -> None:
+        super().__init__(model_dir=model_dir, beam_width=beam_width)
+        self.engine_name = engine_name
+        self.allow_alt_language = False
+
+    def load(self, language: str) -> float:
+        if not _ctc_weights_present(self.model_dir):
+            raise FileNotFoundError(f"Modèle CTC introuvable : {self.model_dir}")
+        t0 = time.time()
+        from transformers import AutoModelForCTC, AutoProcessor
+
+        try:
+            self.processor = AutoProcessor.from_pretrained(
+                str(self.model_dir), local_files_only=True
+            )
+        except Exception:
+            self.processor = AutoProcessor.from_pretrained(
+                str(self.model_dir), local_files_only=True, trust_remote_code=True
+            )
+        try:
+            self.model = AutoModelForCTC.from_pretrained(
+                str(self.model_dir),
+                local_files_only=True,
+                low_cpu_mem_usage=True,
+            )
+        except Exception:
+            try:
+                self.model = AutoModelForCTC.from_pretrained(
+                    str(self.model_dir),
+                    local_files_only=True,
+                    low_cpu_mem_usage=True,
+                    trust_remote_code=True,
+                )
+            except Exception:
+                from transformers import Wav2Vec2ForCTC
+
+                self.model = Wav2Vec2ForCTC.from_pretrained(
+                    str(self.model_dir),
+                    local_files_only=True,
+                    low_cpu_mem_usage=True,
+                )
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model.to(device)
+        self.model.eval()
+        self.language = language
+        return time.time() - t0
+
+
+class AsrRouter:
+    """Un seul modèle ASR en VRAM à la fois, déchargé avant le TTS.
+
+    Routage :
+      wol      → sokho2/mms-300m-wolof  (repli MMS-1B-ALL + adapter wol)
+      dyo      → facebook/mms-1b-all + adapter dyo
+      ful / ff → guizme/pulaar-asr-omniasr-ctc-1b
+                 (repli MMS-1B-ALL + adapter ful si chargement / OOM)
+      fra / eng → facebook/mms-1b-all + adapter correspondant
+    """
+
+    def __init__(self) -> None:
+        self._engine: MmsAsr | None = None
+        self.engine_name = "ASR routeur (aucun modèle chargé)"
+        self.language: str | None = None
+        self.last_load_seconds: float = 0.0
+        self.last_fallback_reason: str | None = None
+        self.last_confidence: float | None = None
+        self.last_clarity: float | None = None
+        self.last_noisy: bool = False
+        self.last_raw_text: str = ""
+        self.last_alt_transcript: str | None = None
+        self.last_alt_language: str | None = None
+        self.last_decode_language: str | None = None
+        self.last_segments: int = 0
+        self.last_raw_duration_s: float = 0.0
+        self.last_trimmed_duration_s: float = 0.0
+
+    def _copy_meta(self, engine: MmsAsr) -> None:
+        self.engine_name = engine.engine_name
+        self.language = engine.language
+        self.last_confidence = engine.last_confidence
+        self.last_clarity = engine.last_clarity
+        self.last_noisy = engine.last_noisy
+        self.last_raw_text = engine.last_raw_text
+        self.last_alt_transcript = engine.last_alt_transcript
+        self.last_alt_language = engine.last_alt_language
+        self.last_decode_language = engine.last_decode_language
+        self.last_segments = engine.last_segments
+        self.last_raw_duration_s = engine.last_raw_duration_s
+        self.last_trimmed_duration_s = engine.last_trimmed_duration_s
+
+    def unload(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.unload()
+            except Exception:  # noqa: BLE001
+                pass
+            self._engine = None
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    def _attempts_for(self, lang: str) -> list[dict]:
+        if lang == "wol":
+            return [
+                {
+                    "id": "wol_300m",
+                    "kind": "standalone",
+                    "dir": SETTINGS.model_asr_wolof_300m,
+                    "name": "sokho2/mms-300m-wolof",
+                },
+                {"id": "mms_wol", "kind": "mms", "lang": "wol"},
+            ]
+        if lang == "ful":
+            return [
+                {
+                    "id": "pulaar_omni",
+                    "kind": "standalone",
+                    "dir": SETTINGS.model_asr_pulaar,
+                    "name": "guizme/pulaar-asr-omniasr-ctc-1b",
+                },
+                {"id": "mms_ful", "kind": "mms", "lang": "ful"},
+            ]
+        return [{"id": f"mms_{lang}", "kind": "mms", "lang": lang}]
+
+    def _load_spec(self, spec: dict, request_lang: str) -> tuple[MmsAsr, float]:
+        if spec["kind"] == "standalone":
+            path = Path(spec["dir"])
+            if not _ctc_weights_present(path):
+                raise FileNotFoundError(f"poids absents : {path}")
+            engine: MmsAsr = StandaloneCtcAsr(path, spec["name"])
+            return engine, engine.load(request_lang)
+        mms_lang = str(spec["lang"])
+        engine = MmsAsr()
+        engine.engine_name = f"facebook/mms-1b-all (adaptateur {mms_lang})"
+        return engine, engine.load(mms_lang)
+
+    def transcribe_turn(
+        self, audio_16k: np.ndarray, language: str
+    ) -> tuple[str, float, float]:
+        """Charge un modèle, transcrit, puis décharge + empty_cache.
+
+        Retourne (texte normalisé, load_s, infer_s). Les métadonnées restent
+        sur l'instance du routeur après déchargement GPU.
+        """
+        lang = canonical_asr_language(language)
+        attempts = self._attempts_for(lang)
+        errors: list[str] = []
+        self.last_fallback_reason = None
+
+        for idx, spec in enumerate(attempts):
+            self.unload()
+            label = spec.get("name") or f"facebook/mms-1b-all + {spec.get('lang')}"
+            print(f"[asr] tentative {spec['id']} → {label}", flush=True)
+            try:
+                engine, load_s = self._load_spec(spec, lang)
+                self._engine = engine
+                self.last_load_seconds = load_s
+                text, infer_s = engine.transcribe(audio_16k)
+                self._copy_meta(engine)
+                if idx > 0:
+                    self.last_fallback_reason = (
+                        f"repli vers {engine.engine_name} après : {'; '.join(errors)}"
+                    )
+                self.unload()
+                return text, load_s, infer_s
+            except Exception as exc:  # noqa: BLE001 — OOM, fichier manquant, archi
+                err = f"{spec['id']}: {type(exc).__name__}: {str(exc)[:240]}"
+                errors.append(err)
+                self.unload()
+                continue
+
+        raise RuntimeError(
+            "Aucun modèle ASR n'a pu être chargé pour la langue "
+            f"{lang!r}. Tentatives : {'; '.join(errors) or 'aucune'}"
+        )

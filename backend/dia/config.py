@@ -37,6 +37,16 @@ class Settings:
     model_asr_mms: Path = field(
         default_factory=lambda: _model_path("MODEL_ASR_MMS_ALL", "facebook__mms-1b-all")
     )
+    model_asr_wolof_300m: Path = field(
+        default_factory=lambda: _model_path(
+            "MODEL_ASR_WOLOF_300M", "sokho2__mms-300m-wolof"
+        )
+    )
+    model_asr_pulaar: Path = field(
+        default_factory=lambda: _model_path(
+            "MODEL_ASR_PULAAR", "guizme__pulaar-asr-omniasr-ctc-1b"
+        )
+    )
     model_asr_whisper_wo: Path = field(
         default_factory=lambda: _model_path(
             "MODEL_ASR_WHISPER_WOLOF", "galsenai__whisper-large-v3-wo"

@@ -1,24 +1,33 @@
 """Boucle vocale complète DIA : audio entrant -> ASR -> réponse -> audio sortant.
 
-Gestion mémoire : sur cette machine (7,8 Go RAM, CPU), MMS-1B et xTTS ne tiennent pas
-simultanément en mémoire. Les modèles sont donc chargés séquentiellement par étape puis
-déchargés (`unload` + gc) entre l'ASR, le cerveau et la synthèse vocale.
+Gestion mémoire GPU : un seul modèle ASR en VRAM à la fois, déchargé
+(`unload` + `torch.cuda.empty_cache`) avant le TTS. xTTS est une instance
+partagée (handler + VoiceLoop) et n'est pas déchargé entre les tours.
 """
 
 from __future__ import annotations
 
+import gc
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .asr import MmsAsr, OnlineAsr
+import torch
+
+from .asr import AsrRouter, OnlineAsr, canonical_asr_language
 from .audio import load_wav, save_wav, wav_stats
 from .brain import ConversationBrain, BrainResult
 from .config import SETTINGS
-from .tts import MmsTts, XttsWolofTts
+from .tts import (
+    MmsTts,
+    XTTS_INFER_LOCK,
+    get_shared_xtts,
+    shared_xtts_is_loaded,
+    shared_xtts_load_seconds,
+)
 
 
 @dataclass
@@ -42,13 +51,14 @@ class TurnResult:
     asr_raw_text: str | None = None
     asr_alt_transcript: str | None = None
     asr_trimmed_duration_s: float | None = None
+    asr_fallback_reason: str | None = None
 
 
 class VoiceLoop:
     def __init__(self, log: Callable[[str], None] = print) -> None:
         self.log = log
         self.brain = ConversationBrain()
-        self.asr = MmsAsr()
+        self.asr = AsrRouter()
 
     def run_turn(
         self,
@@ -79,9 +89,11 @@ class VoiceLoop:
         asr_raw_text: str | None = None
         asr_alt_transcript: str | None = None
         asr_trimmed_duration_s: float | None = None
+        asr_fallback_reason: str | None = None
         online_asr_error: str | None = None
         transcript = ""
         asr_engine = ""
+        asr_lang = canonical_asr_language(input_language)
 
         if SETTINGS.asr_online_configured:
             online_asr = OnlineAsr()
@@ -93,42 +105,50 @@ class VoiceLoop:
             except Exception as exc:  # noqa: BLE001
                 online_asr_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 self.log(f"      ASR en ligne indisponible : {online_asr_error}")
-                self.log("      → repli sur l'ASR local MMS-1B-ALL")
+                self.log("      → repli sur le routeur ASR local")
 
         if not transcript:
             self.log(
-                f"      Chargement ASR : {self.asr.engine_name} (adaptateur='{input_language}')... "
-                "(peut prendre ~15-60 s sur CPU)"
+                f"      Routeur ASR : langue demandée={input_language!r} "
+                f"(canonique={asr_lang!r}) — un seul modèle en VRAM"
             )
-            asr_load_s = self.asr.load(input_language)
-            self.log(f"      ASR chargé en {asr_load_s:.1f} s")
             self.log("      Transcription en cours...")
-            transcript, asr_infer_s = self.asr.transcribe(samples)
+            transcript, asr_load_s, asr_infer_s = self.asr.transcribe_turn(
+                samples, asr_lang
+            )
             asr_confidence = self.asr.last_confidence
             asr_clarity = self.asr.last_clarity
             asr_noisy = self.asr.last_noisy
             asr_raw_text = self.asr.last_raw_text or transcript
             asr_alt_transcript = self.asr.last_alt_transcript
             asr_trimmed_duration_s = round(self.asr.last_trimmed_duration_s, 2)
+            asr_fallback_reason = self.asr.last_fallback_reason
+            asr_engine = self.asr.engine_name
+            self.log(f"      Modèle ASR utilisé : {asr_engine}")
+            if asr_fallback_reason:
+                self.log(f"      Repli ASR : {asr_fallback_reason}")
+            self.log(f"      ASR chargé en {asr_load_s:.1f} s")
             self.log(
                 f"      Transcription obtenue en {asr_infer_s:.1f} s "
                 f"(confiance hors-blancs≈{asr_confidence}, clarté={asr_clarity}, "
                 f"bruitée={'OUI' if asr_noisy else 'non'}, segments={self.asr.last_segments}, "
                 f"audio prétraité={asr_trimmed_duration_s} s, "
-                f"adaptateur choisi={self.asr.last_decode_language})"
+                f"langue décodée={self.asr.last_decode_language})"
             )
-            if asr_raw_text and asr_raw_text != transcript:
-                self.log(f"      CTC brut (avant normalisation) : {asr_raw_text!r}")
+            self.log(f"      Transcription brute (CTC) : {asr_raw_text!r}")
+            self.log(f"      Transcription normalisée : {transcript!r}")
             if asr_alt_transcript:
                 self.log(
                     f"      Hypothèse alternative "
                     f"({self.asr.last_alt_language}) : {asr_alt_transcript!r}"
                 )
-            asr_engine = self.asr.engine_name
-            self.asr.unload()
-            self.log("      ASR déchargé (mémoire libérée)")
+            self.log("      ASR déchargé + torch.cuda.empty_cache() (VRAM libre pour le TTS)")
 
-        self.log(f"\n[2/4] Texte compris ({input_language}) : {transcript!r}")
+        self.log(
+            f"      Résumé ASR : modèle={asr_engine or '—'} | "
+            f"brute={(asr_raw_text or transcript)!r}"
+        )
+        self.log(f"\n[2/4] Texte compris ({asr_lang}) : {transcript!r}")
 
         # ------------------------------------------------------------------
         # 2) Génération de la réponse (règles locales ou DeepSeek)
@@ -203,13 +223,15 @@ class VoiceLoop:
         transcript_file = out_dir / f"{ts_tag}_transcript.txt"
         transcript_file.write_text(
             f"Entrée audio : {input_audio}\n"
-            f"Langue ASR : {input_language}\n"
+            f"Langue ASR : {asr_lang}\n"
+            f"Modèle ASR : {asr_engine}\n"
+            f"Repli ASR : {asr_fallback_reason}\n"
             f"Confiance ASR : {asr_confidence}\n"
             f"Clarté ASR : {asr_clarity}\n"
             f"ASR bruitée : {asr_noisy}\n"
-            f"CTC brut : {asr_raw_text}\n"
+            f"Transcription brute (CTC) : {asr_raw_text}\n"
             f"Hypothèse alternative : {asr_alt_transcript}\n"
-            f"Transcription brute : {transcript}\n"
+            f"Transcription normalisée : {transcript}\n"
             f"DeepSeek appelé : {'OUI' if brain_result.llm_called else 'non'}\n"
             f"Erreur DeepSeek : {brain_result.online_error}\n"
             f"Interprétation DeepSeek : {brain_result.llm_interpretation}\n"
@@ -244,6 +266,7 @@ class VoiceLoop:
             asr_raw_text=asr_raw_text,
             asr_alt_transcript=asr_alt_transcript,
             asr_trimmed_duration_s=asr_trimmed_duration_s,
+            asr_fallback_reason=asr_fallback_reason,
         )
 
         result_file = out_dir / f"{ts_tag}_result.json"
@@ -261,24 +284,21 @@ class VoiceLoop:
 
     def _synthesize(self, brain_result: BrainResult):
         lang = brain_result.language
-        if lang == "wol":
-            tts: XttsWolofTts | MmsTts = XttsWolofTts()
-            load_s = tts.load()
-            wav, sr, infer_s = tts.synthesize(brain_result.text, language="wol")
-            engine = tts.engine_name
-            tts.unload()
-            self.log("      TTS déchargé (mémoire libérée)")
-            return engine, load_s, wav, sr, infer_s
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-        if lang in ("fra", "eng"):
-            # xTTS Wolof a hérité des langues de base fr/en (qualité à valider)
-            tts = XttsWolofTts()
-            load_s = tts.load()
-            wav, sr, infer_s = tts.synthesize(brain_result.text, language=lang)
-            engine = tts.engine_name
-            tts.unload()
-            self.log("      TTS déchargé (mémoire libérée)")
-            return engine, load_s, wav, sr, infer_s
+        if lang in ("wol", "fra", "eng"):
+            with XTTS_INFER_LOCK:
+                already = shared_xtts_is_loaded()
+                tts = get_shared_xtts()
+                load_s = 0.0 if already else shared_xtts_load_seconds()
+                wav, sr, infer_s = tts.synthesize(brain_result.text, language=lang)
+            if already:
+                self.log("      xTTS partagé déjà en VRAM (pas de second chargement)")
+            else:
+                self.log("      xTTS partagé chargé (instance unique handler + VoiceLoop)")
+            return tts.engine_name, load_s, wav, sr, infer_s
 
         if lang in ("ful", "dyo"):
             model_dir = SETTINGS.model_tts_mms_ful if lang == "ful" else SETTINGS.model_tts_mms_dyo
@@ -287,7 +307,7 @@ class VoiceLoop:
             wav, sr, infer_s = tts.synthesize(brain_result.text)
             engine = tts.engine_name
             tts.unload()
-            self.log("      TTS déchargé (mémoire libérée)")
+            self.log("      TTS MMS déchargé (mémoire libérée)")
             return engine, load_s, wav, sr, infer_s
 
         raise ValueError(f"Aucun moteur TTS configuré pour la langue '{lang}'")
