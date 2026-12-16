@@ -19,27 +19,39 @@ def _env_path(name: str, default: str) -> Path:
     return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
 
 
+def _model_path(name: str, subdir: str) -> Path:
+    """Chemin d'un modèle : variable dédiée si définie, sinon MODEL_DIR/subdir."""
+    raw = os.environ.get(name)
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+    base = Path(os.environ.get("MODEL_DIR", "./models"))
+    if not base.is_absolute():
+        base = PROJECT_ROOT / base
+    return (base / subdir).resolve()
+
+
 @dataclass
 class Settings:
     models_dir: Path = field(default_factory=lambda: _env_path("MODEL_DIR", "./models"))
     model_asr_mms: Path = field(
-        default_factory=lambda: _env_path("MODEL_ASR_MMS_ALL", "./models/facebook__mms-1b-all")
+        default_factory=lambda: _model_path("MODEL_ASR_MMS_ALL", "facebook__mms-1b-all")
     )
     model_asr_whisper_wo: Path = field(
-        default_factory=lambda: _env_path(
-            "MODEL_ASR_WHISPER_WOLOF", "./models/galsenai__whisper-large-v3-wo"
+        default_factory=lambda: _model_path(
+            "MODEL_ASR_WHISPER_WOLOF", "galsenai__whisper-large-v3-wo"
         )
     )
     model_tts_xtts_wo: Path = field(
-        default_factory=lambda: _env_path(
-            "MODEL_TTS_XTTS_WOLOF", "./models/galsenai__xTTS-v2-wolof"
+        default_factory=lambda: _model_path(
+            "MODEL_TTS_XTTS_WOLOF", "galsenai__xTTS-v2-wolof"
         )
     )
     model_tts_mms_ful: Path = field(
-        default_factory=lambda: _env_path("MODEL_TTS_MMS_FUL", "./models/facebook__mms-tts-ful")
+        default_factory=lambda: _model_path("MODEL_TTS_MMS_FUL", "facebook__mms-tts-ful")
     )
     model_tts_mms_dyo: Path = field(
-        default_factory=lambda: _env_path("MODEL_TTS_MMS_DYO", "./models/facebook__mms-tts-dyo")
+        default_factory=lambda: _model_path("MODEL_TTS_MMS_DYO", "facebook__mms-tts-dyo")
     )
     outputs_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "outputs")
 

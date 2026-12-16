@@ -28,11 +28,12 @@ from typing import Any
 
 import numpy as np
 
-# Permet d'importer le package `dia` du projet sans installation supplémentaire
+# Permet d'importer le package `dia` et le script de téléchargement du projet
 _PROJECT_ROOT = Path(__file__).resolve().parent
 _BACKEND_DIR = _PROJECT_ROOT / "backend"
-if str(_BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(_BACKEND_DIR))
+for _p in (str(_BACKEND_DIR), str(_PROJECT_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from dia.asr import MmsAsr  # noqa: E402
 from dia.audio import load_wav, wav_stats  # noqa: E402
@@ -59,13 +60,13 @@ def _wav_to_base64(wav: np.ndarray, samplerate: int) -> tuple[str, dict[str, Any
     return base64.b64encode(buf.getvalue()).decode("ascii"), wav_stats(arr, samplerate)
 
 
-def _get_tts() -> XttsWolofTts:
-    """Charge (une seule fois par worker) le modèle xTTS Wolof."""
-    global _TTS_MODEL, _TTS_LOAD_SECONDS
-    if _TTS_MODEL is not None and _TTS_MODEL.model is not None:
-        return _TTS_MODEL
+def _auto_download_enabled() -> bool:
+    """Téléchargement automatique des modèles au premier besoin (activé par défaut)."""
+    return os.environ.get("DIA_AUTO_DOWNLOAD", "1").lower() not in ("0", "false", "no", "off")
 
-    missing = [
+
+def _xtts_missing_files() -> list[str]:
+    return [
         str(p)
         for p in (
             SETTINGS.xtts_model_config,
@@ -75,11 +76,63 @@ def _get_tts() -> XttsWolofTts:
         )
         if not Path(p).exists()
     ]
+
+
+def _mms_missing_files(language: str) -> list[str]:
+    model_dir = Path(SETTINGS.model_asr_mms)
+    candidates = [
+        model_dir / "model.safetensors",
+        model_dir / "config.json",
+        model_dir / f"adapter.{language}.safetensors",
+    ]
+    return [str(p) for p in candidates if not p.exists()]
+
+
+def _bootstrap_models(kind: str, language: str = "wol") -> str | None:
+    """Tente de télécharger les modèles manquants sans jamais planter le handler."""
+    if not _auto_download_enabled():
+        return None
+    try:
+        from scripts.download_models import ensure_mms_asr_model, ensure_xtts_model
+
+        print(f"[handler] Modèles {kind} manquants -> tentative de téléchargement...", flush=True)
+        if kind == "xtts":
+            ok = ensure_xtts_model()
+        elif kind == "mms":
+            ok = ensure_mms_asr_model((language,))
+        else:
+            return f"type de modèle inconnu : {kind}"
+        if not ok:
+            return (
+                f"téléchargement {kind} incomplet (réseau, dépôt indisponible ou "
+                "archive Google Drive inaccessible)"
+            )
+        return None
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{type(exc).__name__}: {str(exc)[:240]}"
+        print(f"[handler] Échec du téléchargement automatique {kind}: {msg}", flush=True)
+        return msg
+
+
+def _get_tts() -> XttsWolofTts:
+    """Charge (une seule fois par worker) le modèle xTTS Wolof."""
+    global _TTS_MODEL, _TTS_LOAD_SECONDS
+    if _TTS_MODEL is not None and _TTS_MODEL.model is not None:
+        return _TTS_MODEL
+
+    missing = _xtts_missing_files()
     if missing:
-        raise FileNotFoundError(
-            "Modèles xTTS Wolof introuvables. Montez le volume RunPod ou définissez "
-            "MODEL_TTS_XTTS_WOLOF / MODEL_DIR. Fichiers manquants : " + ", ".join(missing)
-        )
+        boot_err = _bootstrap_models("xtts")
+        missing = _xtts_missing_files()
+        if missing:
+            details = (
+                "Modèles xTTS Wolof introuvables. Montez le volume RunPod ou définissez "
+                "MODEL_DIR / MODEL_TTS_XTTS_WOLOF, ou lancez `python scripts/download_models.py`. "
+                "Fichiers manquants : " + ", ".join(missing)
+            )
+            if boot_err:
+                details += f" | téléchargement auto : {boot_err}"
+            raise FileNotFoundError(details)
 
     tts = XttsWolofTts()
     t0 = time.time()
@@ -153,6 +206,8 @@ def _handle_tts(inp: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
     language = str(inp.get("language") or "wol").lower().strip()
+    if _mms_missing_files(language):
+        _bootstrap_models("mms", language)
     asr = MmsAsr()
     t0 = time.time()
     load_s = asr.load(language)
@@ -178,6 +233,12 @@ def _handle_asr(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
 def _handle_voice(inp: dict[str, Any], audio_file: Path) -> dict[str, Any]:
     language = str(inp.get("language") or "wol").lower().strip()
     logs: list[str] = []
+
+    # S'assure que les deux moteurs sont disponibles avant de lancer la boucle
+    if _mms_missing_files(language):
+        _bootstrap_models("mms", language)
+    if _xtts_missing_files():
+        _bootstrap_models("xtts")
 
     with tempfile.TemporaryDirectory(prefix="dia-runpod-") as tmpdir:
         loop = VoiceLoop(log=lambda msg: (logs.append(msg), print(msg, flush=True)))
@@ -229,6 +290,7 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
                 "mode": "ping",
                 "message": "pong",
                 "model_root": str(SETTINGS.models_dir),
+                "auto_download": _auto_download_enabled(),
                 "models_present": {
                     "xtts_config": SETTINGS.xtts_model_config.exists(),
                     "xtts_checkpoint": SETTINGS.xtts_model_checkpoint.exists(),
@@ -260,7 +322,9 @@ def handler(job: dict[str, Any]) -> dict[str, Any]:
         traceback.print_exc()
         return {
             "status": "error",
+            "error_type": type(exc).__name__,
             "error": f"{type(exc).__name__}: {exc}",
+            "model_root": str(SETTINGS.models_dir),
         }
 
 
